@@ -226,6 +226,18 @@ pub fn render(content: &str) -> String {
                 r.scoped(&span);
                 r.newline();
             }
+            // A terminal does not interpret HTML: show it as written. Dropping
+            // it hid whole answers, e.g. a reply wrapped in "<output>" on its
+            // own line starts an HTML block that runs to the next blank line.
+            Event::Html(html) => {
+                // One line of an HTML block, with its line ending.
+                let line = html.trim_end_matches(['\n', '\r']);
+                r.push(line);
+                if line.len() < html.len() {
+                    r.newline();
+                }
+            }
+            Event::InlineHtml(html) => r.push(&html),
             _ => {}
         }
     }
@@ -242,6 +254,53 @@ pub fn render(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Strip ANSI escapes and turn NEWLINE back into '\n'.
+    fn plain(rendered: &str) -> String {
+        let mut out = String::new();
+        let mut chars = rendered.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else if c != '\r' {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn html_block_is_shown_verbatim() {
+        // A reply wrapped in tags on their own lines is an HTML block; it used
+        // to render as nothing at all.
+        let out = plain(&render("<output>\nmarker-42\n</output>"));
+        assert_eq!(out.trim_end(), "<output>\nmarker-42\n</output>");
+    }
+
+    #[test]
+    fn html_block_followed_by_text() {
+        let out = plain(&render("<details>\nhidden\n</details>\n\nafter"));
+        assert!(out.contains("<details>\nhidden\n</details>"), "{out:?}");
+        assert!(out.trim_end().ends_with("after"), "{out:?}");
+    }
+
+    #[test]
+    fn lone_tag_is_shown() {
+        assert_eq!(plain(&render("<marker-42>")).trim_end(), "<marker-42>");
+    }
+
+    #[test]
+    fn inline_html_is_shown() {
+        assert_eq!(plain(&render("a <br> b")).trim_end(), "a <br> b");
+        assert_eq!(
+            plain(&render("<output>marker-42</output>")).trim_end(),
+            "<output>marker-42</output>"
+        );
+    }
 
     /// Strip ANSI escape sequences for easier content assertions.
     fn strip_ansi(s: &str) -> String {
