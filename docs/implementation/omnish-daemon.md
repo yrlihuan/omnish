@@ -1089,6 +1089,7 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 **`apply_config_changes(config_path, changes)`** - 将配置变更写入 `daemon.toml`
 - 将变更按是否属于某个 handler 分组（schema 中的 handler + `resolve_dynamic_handler()` 动态解析）
 - 普通变更：根据 kind 调用 `set_toml_value_nested()` 或 `set_toml_value_nested_bool()` 直接写入；路径以 `.use_proxy` 结尾或 `plugins.<name>.enabled` 格式时自动推断为 "toggle" 类型
+- 普通变更的路径必须是 schema 项或 `plugins.<name>.<key>`（`is_plugin_param_path()`，插件开关与参数），否则整批返回 `unknown config path: <path>`、不写入。此前未知路径被当作原始 TOML 键写入：#544 开发期间客户端 path_map 查找失败，把中文菜单显示名发了过来，daemon.toml 因此多出 `["通用"] "语言" = "English"`
 - handler 变更：分组后调用对应处理函数：
   - `handle_add_backend` - 将新后端的各字段写入 `llm.backends.<name>.*`，纯 `api_key` 自动转换为 `api_key_cmd = "echo {key}"`
   - `handle_edit_backend` - 修改已有后端字段；编辑 `api_key_cmd` 时若用户填入的是裸密钥（非命令）会自动 wrap 为 `echo {key}`；检测 `._delete` 按钮变更时调用 `remove_toml_table()` 删除整个后端表

@@ -738,6 +738,7 @@ Config > LLM                          ← 面包屑（带层级指示）
 **测试策略:**
 - Widget 单元测试在测试入口调用 `set_language("en")` 初始化，避免全局状态竞争（commit c3aeeeb）
 - 集成测试 `test_i18n_config.sh` 验证语言选择器显示名、切换流程和翻译覆盖
+- 菜单上报的是显示名路径（翻译后的标签），`change_callback` 经 `path_map` 换回 schema 路径；查不到时不再把显示名路径原样发给 daemon，而是 `notify_error("Failed to save: unknown menu path ...")` 并回滚该项
 
 ## Markdown 渲染 (`markdown.rs`)
 

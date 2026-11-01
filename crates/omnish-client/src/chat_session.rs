@@ -3991,10 +3991,15 @@ impl ChatSession {
 
             let mut change_callback = |change: &widgets::menu::MenuChange| -> bool {
                 let pm = path_map_ref.borrow();
-                let schema_path = pm.get(&change.path)
-                    .cloned()
-                    .unwrap_or_else(|| change.path.clone());
+                let schema_path = pm.get(&change.path).cloned();
                 drop(pm);
+                // The menu reports display paths (translated labels). Sending
+                // one unmapped would have the daemon write it as a raw key,
+                // so refuse and let the menu revert the change.
+                let Some(schema_path) = schema_path else {
+                    notify_error(format!("Failed to save: unknown menu path {}", change.path));
+                    return false;
+                };
 
                 // Client-local paths: save to client.toml, skip RPC
                 if local_paths_ref.contains(&schema_path) {

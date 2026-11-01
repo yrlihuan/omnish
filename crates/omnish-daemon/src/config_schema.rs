@@ -475,6 +475,14 @@ fn find_handler_for_path<'a>(schema: &'a [SchemaItem], path: &str) -> Option<&'a
         .and_then(|s| s.handler.as_deref())
 }
 
+/// `plugins.<name>.<key>`: the plugin toggles and parameters that
+/// `build_config_items` generates from plugin metadata, written as-is.
+fn is_plugin_param_path(path: &str) -> bool {
+    path.strip_prefix("plugins.")
+        .map(|rest| omnish_common::config_edit::split_key_path(rest).len() == 2)
+        .unwrap_or(false)
+}
+
 /// Resolve handlers for dynamically-generated config items (not in the TOML schema).
 /// The client sends sandbox rule changes with well-known path prefixes.
 fn resolve_dynamic_handler(path: &str) -> Option<String> {
@@ -555,6 +563,16 @@ pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> any
             handler_groups.entry(handler).or_default().push(change);
         } else {
             generic.push(change);
+        }
+    }
+
+    // Reject paths that no menu item produces before writing anything. A
+    // client whose display-path lookup missed used to send the translated
+    // labels, which were written as raw keys: daemon.toml got a
+    // `["通用"] "语言" = "English"` table from a zh menu.
+    for change in &generic {
+        if find_schema_item(&schema, &change.path).is_none() && !is_plugin_param_path(&change.path) {
+            anyhow::bail!("unknown config path: {}", change.path);
         }
     }
 
@@ -1108,6 +1126,38 @@ mod tests {
             ConfigItemKind::TextInput { value } => assert_eq!(value, "85"),
             _ => panic!("expected TextInput"),
         }
+    }
+
+    /// A path no menu item produces is rejected without touching the file:
+    /// a zh client once sent its translated labels and daemon.toml got a
+    /// `["通用"] "语言" = "English"` table.
+    #[test]
+    fn test_unknown_path_rejected() {
+        let cfg = tmp_cfg("[client]\nlanguage = \"zh\"\n");
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        let err = match apply_config_changes(&cfg, &[ConfigChange { path: "通用.语言".into(), value: "English".into() }]) {
+            Err(e) => e,
+            Ok(_) => panic!("unknown path was accepted"),
+        };
+        assert!(err.to_string().contains("unknown config path: 通用.语言"), "{err}");
+        // A valid change in the same batch is not applied either.
+        assert!(apply_config_changes(&cfg, &[
+            ConfigChange { path: "general.language".into(), value: "en".into() },
+            ConfigChange { path: "no.such.key".into(), value: "x".into() },
+        ]).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+
+        // Schema paths and plugin parameters still go through.
+        apply_config_changes(&cfg, &[
+            ConfigChange { path: "general.language".into(), value: "en".into() },
+            ConfigChange { path: "plugins.web.max_results".into(), value: "5".into() },
+        ]).unwrap();
+        let out = std::fs::read_to_string(&cfg).unwrap();
+        assert!(out.contains("language = \"en\""), "got:\n{}", out);
+        assert!(out.contains("max_results = \"5\""), "got:\n{}", out);
+        assert!(is_plugin_param_path("plugins.web.enabled"));
+        assert!(!is_plugin_param_path("plugins.web"));
+        assert!(!is_plugin_param_path("plugins.web.a.b"));
     }
 
     #[test]
