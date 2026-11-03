@@ -197,6 +197,7 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
   - `cwd`: 会话工作目录
   - `summary`: LLM 生成的线程摘要（由 `thread_summary` 任务生成）；`/resume` 时在对话选择界面中显示摘要
   - `summary_rounds`: 生成摘要时的对话轮次数
+  - `summary_at`: `Option<u64>` - 生成摘要的时间（epoch ms），用于定期刷新；旧摘要没有此字段（#700）
   - `title_word`: `Option<String>` - 由 `summary` 二次 LLM 调用（`TITLE_WORD_PROMPT`）压缩得到的单个小写英文单词，通过 `ChatReady.thread_title_word` 推送给客户端用作聊天模式 tmux 窗口标签。`summary` 变化时该字段被失效并在下次 `thread_summary` tick 重新生成
   - `model`: 线程级别的模型覆盖（per-thread model override）
   - `system_reminder`: `Option<String>` - 当前 system-reminder 内容（用于变更检测，判断是否需要更新系统提示词）
@@ -1291,12 +1292,13 @@ schedule = "0 10 0 * * *" # 每天 00:10 生成
 
 
 #### 5. `thread_summary` - 对话摘要任务
-**执行周期:** 每10分钟 (`0 */10 * * * *`)
+**执行周期:** 每分钟 (`* * * * *`)
 **功能:** 扫描所有对话线程，为有新对话轮次的线程生成或更新摘要以及 `title_word`，存储到线程的 `.meta.json` sidecar 文件中（`ThreadMeta.summary` / `ThreadMeta.title_word` 字段）
 **特点:**
 - 只对有内容（`rounds > 0`）且摘要已过期（新增轮次超过阈值）的线程生成摘要
 - 调用 LLM 后端生成简短摘要文本，使用 `SharedLlmBackend` 和各后端的 `max_content_chars()`；LLM 响应经 `strip_thinking_block()` 去除 `<thinking>` 标签（#527）
 - **模型选择与回退（#698）**：`candidate_backends()` 按顺序给出候选：线程上一次成功 LLM 调用的后端（`last_model`，其消息与该模型兼容，如 thinking signature），该后端已不在配置中时用线程选定的 `model`，再依次是 chat 与 summarize 后端，同名只试一次。`complete_with_fallback()` 逐个尝试，出错或回复不可用（如 title_word 不是英文单词）就换下一个
+- **定期刷新（#700）**：已有摘要的线程，轮次数比 `summary_rounds` 多至少 10 轮（`REFRESH_MIN_NEW_ROUNDS`）且距 `summary_at` 至少 7 天（`REFRESH_MIN_AGE_MS`）时重新生成摘要和 `title_word`，内容取最后一次完整压缩之后的最后 20 轮（`REFRESH_EXCHANGES`），压缩后还没有新对话则跳过。没有 `summary_at` 的旧摘要视为已满 7 天。任务没有防重入，每次运行最多刷新 1 个线程，避免积压的线程让一次运行超过下一个 tick 而被重复总结；首次摘要不受此限制。刷新失败时保留旧摘要并走失败回避
 - **失败回避（#698）**：summary 或 title_word 在所有候选上都失败时记录 `summary_failed_at` 与 `summary_failed_rounds`；此后只有满 24 小时（`RETRY_AFTER_MS`）且线程轮次数大于失败时的轮次数才重试，否则保持无摘要状态，避免每次 tick 重复请求失败的模型
 - `summary` 变化时用第二次 LLM 调用（`TITLE_WORD_PROMPT`）推导出单个小写英文单词 `title_word`，用作聊天模式的 tmux 窗口标签（通过 `ChatReady.thread_title_word` 推送给客户端）。既有线程无需重跑 summary，本任务下次 tick 会补全 `title_word`
 - 派生出新 `title_word` 时通过 `broadcast_server_push`（`push.rs`）向所有已连接客户端广播 `ServerPush { kind: "thread_title_update" }`，使正处于该线程聊天中的客户端无需等待 resume 即可更新 tmux 标签

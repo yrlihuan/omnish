@@ -9,6 +9,14 @@ use tokio_cron_scheduler::Job;
 /// before trying the thread again (#698).
 const RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// A summary is refreshed once the thread has this many rounds more than when
+/// it was generated...
+const REFRESH_MIN_NEW_ROUNDS: u32 = 10;
+/// ...and it is at least this old (#700).
+const REFRESH_MIN_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Rounds a refreshed summary is generated from: the last ones of the live window.
+const REFRESH_EXCHANGES: usize = 20;
+
 pub struct ThreadSummaryTask {
     config: ConfigMap,
     schedule: String,
@@ -110,6 +118,14 @@ fn in_failure_backoff(meta: &ThreadMeta, rounds: u32, now_ms: u64) -> bool {
     }
 }
 
+/// True when an existing summary is out of date (#700). A summary from before
+/// `summary_at` existed counts as old enough.
+fn needs_refresh(meta: &ThreadMeta, rounds: u32, now_ms: u64) -> bool {
+    meta.summary.is_some()
+        && rounds.saturating_sub(meta.summary_rounds.unwrap_or(0)) >= REFRESH_MIN_NEW_ROUNDS
+        && now_ms >= meta.summary_at.unwrap_or(0).saturating_add(REFRESH_MIN_AGE_MS)
+}
+
 /// Run `req` (built per backend, as limits differ) on each backend in turn
 /// until one returns a response `accept` keeps. None when all failed.
 async fn complete_with_fallback(
@@ -166,6 +182,10 @@ async fn generate_thread_summaries(
     now_ms: u64,
 ) -> anyhow::Result<()> {
     let thread_ids = conv_mgr.list_thread_ids();
+    // At most one refresh per run: the task fires every minute with no guard
+    // against overlapping runs, so a backlog of stale threads must not make a
+    // run outlast the next tick and summarize the same threads twice.
+    let mut refresh_used = false;
 
     for thread_id in &thread_ids {
         let rounds = conv_mgr.count_rounds(thread_id);
@@ -183,31 +203,42 @@ async fn generate_thread_summaries(
             (Some(_), Some(prev_rounds)) => prev_rounds < 5 && rounds > prev_rounds,
             _ => false,
         };
+        let refresh = !needs_summary && !refresh_used && needs_refresh(&meta, rounds, now_ms);
         let needs_title = meta.summary.is_some() && meta.title_word.is_none();
-        if !needs_summary && !needs_title {
+        if !needs_summary && !refresh && !needs_title {
             continue;
         }
         if in_failure_backoff(&meta, rounds, now_ms) {
             continue;
         }
+
+        let exchanges: Vec<_> = if needs_summary {
+            // Get up to 5 exchanges for summary generation
+            conv_mgr.get_all_exchanges(thread_id).into_iter().take(5).collect()
+        } else if refresh {
+            // Empty right after a compaction: nothing to summarize yet.
+            let live = conv_mgr.get_live_exchanges(thread_id);
+            let skip = live.len().saturating_sub(REFRESH_EXCHANGES);
+            live.into_iter().skip(skip).collect()
+        } else {
+            Vec::new()
+        };
+        if exchanges.is_empty() && !needs_title {
+            continue;
+        }
+
         let backends = candidates(&meta);
         if backends.is_empty() {
             tracing::debug!("thread_summary: no LLM available, skipping");
             return Ok(());
         }
+        refresh_used |= refresh && !exchanges.is_empty();
 
         let mut updated_meta = meta.clone();
         let mut meta_dirty = false;
         let mut failed = false;
 
-        if needs_summary {
-            // Get up to 5 exchanges for summary generation
-            let exchanges = conv_mgr.get_all_exchanges(thread_id);
-            let exchanges: Vec<_> = exchanges.into_iter().take(5).collect();
-            if exchanges.is_empty() {
-                continue;
-            }
-
+        if !exchanges.is_empty() {
             // Build conversation text
             let mut conversation_text = String::new();
             for (user, assistant) in &exchanges {
@@ -238,6 +269,7 @@ async fn generate_thread_summaries(
                 Some(summary) => {
                     updated_meta.summary = Some(summary);
                     updated_meta.summary_rounds = Some(rounds);
+                    updated_meta.summary_at = Some(now_ms);
                     // Summary changed, invalidate the derived title_word so it
                     // gets regenerated from the new summary below.
                     updated_meta.title_word = None;
@@ -317,6 +349,7 @@ async fn generate_thread_summaries(
             conv_mgr.update_meta(thread_id, |m| {
                 m.summary = updated_meta.summary;
                 m.summary_rounds = updated_meta.summary_rounds;
+                m.summary_at = updated_meta.summary_at;
                 m.title_word = updated_meta.title_word;
                 m.summary_failed_at = updated_meta.summary_failed_at;
                 m.summary_failed_rounds = updated_meta.summary_failed_rounds;
@@ -481,6 +514,153 @@ mod tests {
         assert_eq!(meta.summary_rounds, Some(2));
         assert!(meta.summary_failed_at.is_none());
         assert!(meta.summary_failed_rounds.is_none());
+    }
+
+    /// Thread with `n` rounds q0/a0.. and a summary generated at `summary_rounds`.
+    fn summarized_thread(conv_mgr: &ConversationManager, n: u32, summary_rounds: u32, summary_at: Option<u64>) -> String {
+        let id = conv_mgr.create_thread(ThreadMeta {
+            summary: Some("old".to_string()),
+            summary_rounds: Some(summary_rounds),
+            summary_at,
+            title_word: Some("old".to_string()),
+            ..Default::default()
+        });
+        for i in 0..n {
+            conv_mgr.append_messages(&id, &[user_msg(&format!("q{i}.")), assistant_msg(&format!("a{i}."))]);
+        }
+        id
+    }
+
+    fn only(llm: &Arc<MockLlm>) -> impl Fn(&ThreadMeta) -> Vec<Arc<dyn LlmBackend>> + Sync {
+        let llm = llm.clone();
+        move |_| vec![llm.clone() as Arc<dyn LlmBackend>]
+    }
+
+    #[test]
+    fn test_needs_refresh_requires_new_rounds_and_age() {
+        let week = REFRESH_MIN_AGE_MS;
+        let meta = ThreadMeta {
+            summary: Some("s".to_string()),
+            summary_rounds: Some(5),
+            summary_at: Some(1_000),
+            ..Default::default()
+        };
+        assert!(needs_refresh(&meta, 15, 1_000 + week));
+        assert!(!needs_refresh(&meta, 14, 1_000 + week), "too few new rounds");
+        assert!(!needs_refresh(&meta, 15, 1_000 + week - 1), "too recent");
+        // Rounds below summary_rounds must not underflow.
+        assert!(!needs_refresh(&meta, 2, 1_000 + week));
+        // Summary from before summary_at existed: only the rounds matter.
+        let legacy = ThreadMeta { summary_at: None, ..meta.clone() };
+        assert!(needs_refresh(&legacy, 15, week));
+        // No summary is not a refresh.
+        let none = ThreadMeta { summary: None, ..meta };
+        assert!(!needs_refresh(&none, 15, 1_000 + week));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_uses_last_rounds_and_updates_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_mgr = ConversationManager::new(dir.path().to_path_buf());
+        let id = summarized_thread(&conv_mgr, 25, 5, Some(0));
+
+        let llm = MockLlm::new("llm", Some("fresh"));
+        let now = REFRESH_MIN_AGE_MS;
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+
+        let context = llm.calls.lock().unwrap()[0].clone();
+        assert!(context.contains("q24."));
+        assert!(context.contains("q5."), "20th round from the end included");
+        assert!(!context.contains("q4."), "older rounds left out");
+
+        let meta = conv_mgr.load_meta(&id);
+        assert_eq!(meta.summary.as_deref(), Some("fresh"));
+        assert_eq!(meta.summary_rounds, Some(25));
+        assert_eq!(meta.summary_at, Some(now));
+        assert_eq!(meta.title_word.as_deref(), Some("fresh"));
+
+        // Summary and title word only, and not due again on the next tick.
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now + 60_000).await.unwrap();
+        assert_eq!(llm.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_only_reads_after_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_mgr = ConversationManager::new(dir.path().to_path_buf());
+        let id = summarized_thread(&conv_mgr, 15, 5, Some(0));
+        let (_, total) = conv_mgr.snapshot_for_compact(&id).unwrap();
+        let msg = crate::compact::make_compact_message("COMPACT SUMMARY", 1);
+        conv_mgr.append_compact_summary(&id, total, msg).unwrap();
+
+        // Compacted with no new round yet: nothing to summarize, and the
+        // thread must not use up this run's refresh.
+        let other = summarized_thread(&conv_mgr, 15, 5, Some(0));
+        let llm = MockLlm::new("llm", Some("fresh"));
+        let now = REFRESH_MIN_AGE_MS;
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        assert_eq!(conv_mgr.load_meta(&id).summary.as_deref(), Some("old"));
+        assert_eq!(conv_mgr.load_meta(&other).summary.as_deref(), Some("fresh"));
+        llm.calls.lock().unwrap().clear();
+
+        conv_mgr.append_messages(&id, &[user_msg("after."), assistant_msg("done.")]);
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        let context = llm.calls.lock().unwrap()[0].clone();
+        assert!(context.contains("after."));
+        assert!(!context.contains("q14."), "rounds before the compaction left out");
+        assert!(!context.contains("COMPACT SUMMARY"));
+        assert_eq!(conv_mgr.load_meta(&id).summary.as_deref(), Some("fresh"));
+    }
+
+    #[tokio::test]
+    async fn test_one_refresh_per_run_but_first_summaries_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_mgr = ConversationManager::new(dir.path().to_path_buf());
+        let stale: Vec<_> = (0..3).map(|_| summarized_thread(&conv_mgr, 15, 5, None)).collect();
+        let new: Vec<_> = (0..2)
+            .map(|_| {
+                let id = conv_mgr.create_thread(ThreadMeta::default());
+                conv_mgr.append_messages(&id, &[user_msg("q"), assistant_msg("a")]);
+                id
+            })
+            .collect();
+        let refreshed = |conv_mgr: &ConversationManager| {
+            stale.iter().filter(|id| conv_mgr.load_meta(id).summary.as_deref() == Some("fresh")).count()
+        };
+
+        let llm = MockLlm::new("llm", Some("fresh"));
+        let now = REFRESH_MIN_AGE_MS;
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        assert_eq!(refreshed(&conv_mgr), 1);
+        for id in &new {
+            assert_eq!(conv_mgr.load_meta(id).summary.as_deref(), Some("fresh"));
+        }
+
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        assert_eq!(refreshed(&conv_mgr), 2);
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        assert_eq!(refreshed(&conv_mgr), 3);
+    }
+
+    #[tokio::test]
+    async fn test_failed_refresh_keeps_old_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_mgr = ConversationManager::new(dir.path().to_path_buf());
+        let id = summarized_thread(&conv_mgr, 15, 5, Some(0));
+
+        let llm = MockLlm::new("llm", None);
+        let now = REFRESH_MIN_AGE_MS;
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now).await.unwrap();
+        let meta = conv_mgr.load_meta(&id);
+        assert_eq!(meta.summary.as_deref(), Some("old"));
+        assert_eq!(meta.title_word.as_deref(), Some("old"));
+        assert_eq!(meta.summary_rounds, Some(5));
+        assert_eq!(meta.summary_at, Some(0));
+        assert_eq!(meta.summary_failed_at, Some(now));
+
+        // Backoff applies, so the next tick makes no call.
+        generate_thread_summaries(&conv_mgr, &only(&llm), "en", &registry(), now + 60_000).await.unwrap();
+        assert_eq!(llm.calls(), 1);
     }
 
     #[tokio::test]

@@ -21,6 +21,10 @@ pub struct ThreadMeta {
     /// Number of conversation rounds when summary was last generated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_rounds: Option<u32>,
+    /// When summary was last generated (epoch ms). None on summaries from
+    /// before this field existed (#700).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_at: Option<u64>,
     /// Single English word derived from `summary`, used as the tmux window
     /// label when resuming the thread. Regenerated when `summary` changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,6 +996,16 @@ impl ConversationManager {
         };
         drop(threads);
 
+        Self::exchanges_of(&msgs)
+    }
+
+    /// Like `get_all_exchanges`, but only the exchanges in the live window
+    /// (from the last full-compaction summary onward, see `load_raw_messages`).
+    pub fn get_live_exchanges(&self, thread_id: &str) -> Vec<(String, String)> {
+        Self::exchanges_of(&self.load_raw_messages(thread_id))
+    }
+
+    fn exchanges_of(msgs: &[serde_json::Value]) -> Vec<(String, String)> {
         let mut exchanges = Vec::new();
         let mut i = 0;
         while i < msgs.len() {
