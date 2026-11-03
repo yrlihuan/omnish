@@ -110,6 +110,8 @@ struct AgentLoopState {
     /// tool call, so the request was sent again once. Only the call right
     /// after it sees the flag; it is cleared on every response.
     empty_retried: bool,
+    /// Detects a model repeating the same tool calls with the same results.
+    tool_rounds: ToolRoundTracker,
     /// Cumulative token usage across all LLM calls in this agent loop.
     cumulative_usage: omnish_llm::backend::Usage,
     /// Token usage from the most recent single LLM API call.
@@ -1903,6 +1905,7 @@ async fn handle_chat_message(
         effective_backend,
         llm_retries: 0,
         empty_retried: false,
+        tool_rounds: Default::default(),
         cumulative_usage: Default::default(),
         last_response_usage: Default::default(),
         last_model: String::new(),
@@ -2289,6 +2292,69 @@ async fn auto_compact_mid_turn(
 }
 
 /// Core agent loop: calls LLM, executes tools, pauses on client-side tools.
+/// Upper bound on LLM calls in one turn, a last resort against a runaway loop.
+/// Auto compaction keeps long turns within the context window, so real work can
+/// run for a long time: at 100 this stopped a turn making 94 distinct tool calls.
+const MAX_AGENT_ITERATIONS: usize = 1000;
+
+/// Consecutive tool rounds with identical calls and results that end a turn.
+/// Results count so that polling is not caught as soon as its output changes.
+const MAX_IDENTICAL_TOOL_ROUNDS: u32 = 5;
+
+/// Counts consecutive identical tool rounds at the tail of a turn's messages.
+#[derive(Default)]
+struct ToolRoundTracker {
+    /// Message count at the last check. Retries re-enter the loop with the
+    /// same tail, which must not count as another round.
+    checked_len: usize,
+    last: Option<u64>,
+    count: u32,
+}
+
+impl ToolRoundTracker {
+    /// Update from the current messages and return the identical round count.
+    fn observe(&mut self, messages: &[omnish_llm::backend::TaggedMessage]) -> u32 {
+        if messages.len() == self.checked_len {
+            return self.count;
+        }
+        self.checked_len = messages.len();
+        let current = tool_round_fingerprint(messages);
+        match current {
+            Some(_) if current == self.last => self.count += 1,
+            Some(_) => self.count = 1,
+            None => self.count = 0,
+        }
+        self.last = current;
+        self.count
+    }
+}
+
+/// Hash of the last tool round: the assistant's tool calls in order, each with
+/// its result. Tool call ids are left out since they differ on every call. None
+/// when the messages do not end with a tool round.
+fn tool_round_fingerprint(messages: &[omnish_llm::backend::TaggedMessage]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let [.., call_msg, result_msg] = messages else {
+        return None;
+    };
+    let calls = call_msg.content["content"].as_array()?;
+    let results = result_msg.content["content"].as_array()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for call in calls.iter().filter(|b| b["type"] == "tool_use") {
+        any = true;
+        call["name"].to_string().hash(&mut hasher);
+        call["input"].to_string().hash(&mut hasher);
+        // Parallel results can come back in any order: match them by id.
+        let result = results
+            .iter()
+            .find(|r| r["type"] == "tool_result" && r["tool_use_id"] == call["id"]);
+        result.map(|r| r["content"].to_string()).hash(&mut hasher);
+        result.map(|r| r["is_error"].to_string()).hash(&mut hasher);
+    }
+    any.then(|| hasher.finish())
+}
+
 /// Used by both `handle_chat_message` (initial) and `handle_tool_result` (resumption).
 /// Messages are sent incrementally through `tx` as they're produced (streaming).
 async fn run_agent_loop(
@@ -2305,9 +2371,7 @@ async fn run_agent_loop(
     let opts = &ctx.opts;
     let backend = state.effective_backend.clone();
 
-    let max_iterations = 100;
-
-    for iteration in state.iteration..max_iterations {
+    for iteration in state.iteration..MAX_AGENT_ITERATIONS {
         // Supersession trumps cancellation: if a newer ChatMessage has bumped
         // the thread generation, drop this loop entirely without writing.
         if is_superseded(&state, ctx).await {
@@ -2318,6 +2382,28 @@ async fn run_agent_loop(
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::info!("Agent loop cancelled by user at iteration {} (thread={})", iteration, state.cm.thread_id);
             persist_unsaved_sanitized(&mut state, ctx).await;
+            return;
+        }
+
+        // Stop a model stuck repeating itself instead of letting it run on to
+        // the iteration limit. Checked here to cover daemon and client tools.
+        let identical_rounds = state.tool_rounds.observe(&state.llm_req.extra_messages);
+        if identical_rounds >= MAX_IDENTICAL_TOOL_ROUNDS {
+            tracing::warn!(
+                "Agent loop stopped after {} identical tool rounds (thread={})",
+                identical_rounds,
+                state.cm.thread_id
+            );
+            end_turn_with_note(
+                state,
+                ctx,
+                &tx,
+                format!(
+                    "(Agent stopped: the same tool calls returned the same results {} times in a row)",
+                    identical_rounds
+                ),
+            )
+            .await;
             return;
         }
 
@@ -2837,16 +2923,26 @@ async fn run_agent_loop(
         }
     }
 
-    // Exhausted iterations - store what we have. Skip if superseded.
+    tracing::warn!(
+        "Agent loop exhausted {} iterations (thread={})",
+        MAX_AGENT_ITERATIONS,
+        state.cm.thread_id
+    );
+    end_turn_with_note(state, ctx, &tx, "(Agent reached maximum tool call limit)".to_string()).await;
+}
+
+/// End a turn the loop gave up on: store `text` as the assistant's reply and
+/// show it. Skipped if a newer message superseded the loop.
+async fn end_turn_with_note(
+    mut state: AgentLoopState,
+    ctx: &HandlerCtx,
+    tx: &mpsc::Sender<Message>,
+    text: String,
+) {
+    let conv_mgr = &ctx.conv_mgr;
     if is_superseded(&state, ctx).await {
         return;
     }
-    tracing::warn!(
-        "Agent loop exhausted {} iterations (thread={})",
-        max_iterations,
-        state.cm.thread_id
-    );
-    let text = "(Agent reached maximum tool call limit)".to_string();
     state.llm_req.extra_messages.push(omnish_llm::backend::TaggedMessage::new(
         serde_json::json!({
             "role": "assistant",
@@ -4042,7 +4138,7 @@ async fn handle_template(name: &str, mgr: &SessionManager, tool_registry: &omnis
                  === Message Format ===\n\
                  [conversation history if resuming thread...]\n\
                  User: {{query}}\n\
-                 [agent loop: tool_use → tool_result, up to 5 iterations]\n\
+                 [agent loop: tool_use → tool_result, repeated until done]\n\
                  Assistant: {{response}}",
                 system_prompt,
                 tools_json.join("\n"),
@@ -5521,6 +5617,72 @@ mod tests {
         assert!(blocks.iter().all(|b| b["type"] != "tool_use"));
         assert_eq!(blocks[0]["type"], "thinking");
         assert_eq!(blocks[1]["type"], "text");
+    }
+
+    #[test]
+    fn test_tool_round_tracker() {
+        use omnish_llm::backend::{CacheHint, TaggedMessage};
+        let msg = |v: serde_json::Value| TaggedMessage::new(v, CacheHint::None);
+        // One tool round; ids change on every call, as they do from a model.
+        let round = |id: &str, cmd: &str, output: &str| {
+            vec![
+                msg(serde_json::json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_use", "id": id, "name": "bash", "input": {"command": cmd}},
+                ]})),
+                msg(serde_json::json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": output, "is_error": false},
+                ]})),
+            ]
+        };
+        let mut messages = vec![msg(serde_json::json!({"role": "user", "content": "go"}))];
+        let mut t = ToolRoundTracker::default();
+        assert_eq!(t.observe(&messages), 0, "no tool round yet");
+
+        messages.extend(round("a", "ls", "x"));
+        assert_eq!(t.observe(&messages), 1);
+        // A retry re-enters the loop with the same messages: not a new round.
+        assert_eq!(t.observe(&messages), 1);
+
+        messages.extend(round("b", "ls", "x"));
+        assert_eq!(t.observe(&messages), 2, "same call and result, different id");
+
+        // Polling whose output changed is not a repeat.
+        messages.extend(round("c", "ls", "y"));
+        assert_eq!(t.observe(&messages), 1);
+        // Neither is a different command with the same output.
+        messages.extend(round("d", "pwd", "y"));
+        assert_eq!(t.observe(&messages), 1);
+
+        // A text reply in between resets the count.
+        messages.extend(round("e", "pwd", "y"));
+        assert_eq!(t.observe(&messages), 2);
+        messages.push(msg(serde_json::json!({"role": "assistant", "content": "done"})));
+        assert_eq!(t.observe(&messages), 0);
+    }
+
+    #[test]
+    fn test_tool_round_fingerprint_parallel_results_any_order() {
+        use omnish_llm::backend::{CacheHint, TaggedMessage};
+        let msg = |v: serde_json::Value| TaggedMessage::new(v, CacheHint::None);
+        let round = |first: &str, second: &str| {
+            let result = |id: &str, out: &str| serde_json::json!(
+                {"type": "tool_result", "tool_use_id": id, "content": out, "is_error": false}
+            );
+            let out = |id: &str| if id == "a" { "1" } else { "2" };
+            [
+                msg(serde_json::json!({"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "one"}},
+                    {"type": "tool_use", "id": "b", "name": "bash", "input": {"command": "two"}},
+                ]})),
+                msg(serde_json::json!({"role": "user", "content": [
+                    result(first, out(first)), result(second, out(second)),
+                ]})),
+            ]
+        };
+        let fingerprint = tool_round_fingerprint(&round("a", "b"));
+        assert!(fingerprint.is_some());
+        assert_eq!(fingerprint, tool_round_fingerprint(&round("b", "a")));
     }
 
     #[test]
