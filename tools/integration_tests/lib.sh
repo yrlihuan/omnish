@@ -602,7 +602,13 @@ dump_client_events() {
     _tmux send-keys -t "$PANE" Escape 2>/dev/null || true
     sleep 0.2
     _tmux send-keys -t "$PANE" Escape 2>/dev/null || true
-    sleep 0.2
+    # An Escape that reaches readline waits up to keyseq-timeout (500ms) for
+    # the rest of a key sequence and would swallow the next key. Then C-c
+    # clears whatever the test left on the shell line: ":" only enters chat
+    # on an empty line.
+    sleep 0.6
+    _tmux send-keys -t "$PANE" C-c 2>/dev/null || true
+    sleep 0.5
     _tmux send-keys -t "$PANE" -- ":" 2>/dev/null || true
     sleep 0.3
     _tmux send-keys -t "$PANE" -- "/debug events" 2>/dev/null || true
