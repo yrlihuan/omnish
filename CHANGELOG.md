@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.4 (2026-11-30)
+
+### Chores
+- **llm**: Refresh provider presets to the current flagships used by `install.sh` and the config provider picker: Anthropic `claude-opus-5-5`, OpenAI `gpt-6.1-sol`, DeepSeek `deepseek-flash`, Moonshot `kimi-k3.1-pro` (cn/global), and MiniMax `MiniMax-M3`. Their `context_window` is raised to 1M tokens (Anthropic 1,000,000; the others 1,048,576).
+
 ## v0.9.3 (2026-10-30)
 
 ### Fixes
