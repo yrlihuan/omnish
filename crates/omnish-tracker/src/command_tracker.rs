@@ -1,15 +1,54 @@
 use crate::osc133_detector::{Osc133Event, Osc133EventKind};
 use crate::prompt_detector::{strip_ansi, PromptDetector};
 use omnish_store::command::CommandRecord;
+use std::collections::VecDeque;
 
 const SUMMARY_HEAD_LINES: usize = 5;
 const SUMMARY_TAIL_LINES: usize = 5;
+
+/// Bounded collection of output lines for the pending command.
+///
+/// `make_summary` only ever needs the first few and last few lines, so keeping
+/// every line wastes memory for long-running commands (`top`, `watch`,
+/// `tail -f`, ...) that may never reach the next prompt. This keeps the head and
+/// tail only, making memory O(1) regardless of how much output is produced.
+struct OutputLines {
+    head: Vec<String>,
+    tail: VecDeque<String>,
+    total: usize,
+}
+
+impl OutputLines {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        self.total += 1;
+        if self.head.len() < SUMMARY_HEAD_LINES {
+            self.head.push(line);
+        } else {
+            self.tail.push_back(line);
+            if self.tail.len() > SUMMARY_TAIL_LINES {
+                self.tail.pop_front();
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        make_summary(&self.head, &self.tail, self.total)
+    }
+}
 
 struct PendingCommand {
     started_at: u64,
     stream_offset: u64,
     input_buf: Vec<u8>,
-    output_lines: Vec<String>,
+    output: OutputLines,
     /// True once we've seen \r or \n in the input (user pressed Enter).
     /// Output before this point is shell echo and should be excluded from the summary.
     entered: bool,
@@ -76,7 +115,7 @@ impl CommandTracker {
             .or_else(|| extract_command_line(&pending.input_buf));
         // Use runtime cwd if available, otherwise fall back to session cwd
         let cwd = pending.osc_cwd.or_else(|| self.cwd.clone());
-        let output_summary = make_summary(&pending.output_lines);
+        let output_summary = pending.output.summary();
         let stream_length = stream_pos - pending.stream_offset;
         CommandRecord {
             command_id: format!("{}:{}", self.session_id, seq),
@@ -108,7 +147,7 @@ impl CommandTracker {
                 for line in text.split('\n') {
                     let trimmed = line.trim_end_matches('\r');
                     if !trimmed.is_empty() {
-                        pending.output_lines.push(trimmed.to_string());
+                        pending.output.push(trimmed.to_string());
                     }
                 }
             }
@@ -130,7 +169,7 @@ impl CommandTracker {
                     started_at: timestamp_ms,
                     stream_offset: stream_pos,
                     input_buf: Vec::new(),
-                    output_lines: Vec::new(),
+                    output: OutputLines::new(),
                     entered: false,
                     osc_command_line: None,
                     osc_original_input: None,
@@ -146,7 +185,7 @@ impl CommandTracker {
                     started_at: timestamp_ms,
                     stream_offset: stream_pos,
                     input_buf: Vec::new(),
-                    output_lines: Vec::new(),
+                    output: OutputLines::new(),
                     entered: false,
                     osc_command_line: None,
                     osc_original_input: None,
@@ -180,7 +219,7 @@ impl CommandTracker {
                     started_at: timestamp_ms,
                     stream_offset: stream_pos,
                     input_buf: Vec::new(),
-                    output_lines: Vec::new(),
+                    output: OutputLines::new(),
                     entered: false,
                     osc_command_line: None,
                     osc_original_input: None,
@@ -199,7 +238,7 @@ impl CommandTracker {
                         started_at: timestamp_ms,
                         stream_offset: stream_pos,
                         input_buf: Vec::new(),
-                        output_lines: Vec::new(),
+                        output: OutputLines::new(),
                         entered: false,
                         osc_command_line: None,
                         osc_original_input: None,
@@ -240,7 +279,7 @@ impl CommandTracker {
                 for line in text.split('\n') {
                     let trimmed = line.trim_end_matches('\r');
                     if !trimmed.is_empty() {
-                        pending.output_lines.push(trimmed.to_string());
+                        pending.output.push(trimmed.to_string());
                     }
                 }
             }
@@ -299,19 +338,24 @@ fn extract_command_line(input: &[u8]) -> Option<String> {
     }
 }
 
-fn make_summary(lines: &[String]) -> String {
-    let total = lines.len();
+fn make_summary(head: &[String], tail: &VecDeque<String>, total: usize) -> String {
     if total <= SUMMARY_HEAD_LINES + SUMMARY_TAIL_LINES {
-        lines.join("\n")
+        let mut out = String::new();
+        for (i, line) in head.iter().chain(tail.iter()).enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out
     } else {
-        let head = &lines[..SUMMARY_HEAD_LINES];
-        let tail = &lines[total - SUMMARY_TAIL_LINES..];
         let omitted = total - SUMMARY_HEAD_LINES - SUMMARY_TAIL_LINES;
+        let tail = tail.iter().cloned().collect::<Vec<_>>().join("\n");
         format!(
             "{}\n... ({} lines omitted) ...\n{}",
             head.join("\n"),
             omitted,
-            tail.join("\n")
+            tail
         )
     }
 }
@@ -365,6 +409,43 @@ mod tests {
         let summary = &cmds[0].output_summary;
         assert!(summary.contains("line 0"), "summary should contain head");
         assert!(summary.contains("line 19"), "summary should contain tail");
+    }
+
+    #[test]
+    fn test_output_lines_bounded_for_long_running_command() {
+        let mut tracker = make_tracker();
+        tracker.feed_output(b"$ ", 1000, 0);
+        tracker.feed_input(b"watch -n1 date\r\n", 1001);
+
+        // A long-running command never reaches the next prompt, so its output
+        // must not be retained line by line.
+        let mut chunk = String::new();
+        for i in 0..10_000 {
+            chunk.push_str(&format!("line {i}\r\n"));
+        }
+        let cmds = tracker.feed_output(chunk.as_bytes(), 1002, 100);
+        assert!(cmds.is_empty(), "no command completes without a prompt");
+
+        let pending = tracker.pending.as_ref().unwrap();
+        assert_eq!(pending.output.total, 10_000);
+        assert_eq!(pending.output.head.len(), SUMMARY_HEAD_LINES);
+        assert_eq!(pending.output.tail.len(), SUMMARY_TAIL_LINES);
+
+        let summary = pending.output.summary();
+        assert!(summary.contains("line 0"), "summary should keep the head");
+        assert!(!summary.contains("line 5000"), "middle lines should be dropped");
+        assert!(summary.contains("line 9999"), "summary should keep the tail");
+        assert!(summary.contains("9990 lines omitted"));
+    }
+
+    #[test]
+    fn test_output_summary_keeps_order_when_small() {
+        let mut tracker = make_tracker();
+        tracker.feed_output(b"$ ", 1000, 0);
+        tracker.feed_input(b"seq 1 7\r\n", 1001);
+        let cmds = tracker.feed_output(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n$ ", 1002, 100);
+        // The trailing prompt line is collected too, matching prior behavior.
+        assert_eq!(cmds[0].output_summary, "1\n2\n3\n4\n5\n6\n7\n$ ");
     }
 
     #[test]
