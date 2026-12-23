@@ -110,16 +110,15 @@ impl ShellCompleter {
 
         // If current ghost is still a prefix match, keep showing it
         if let Some(ref ghost) = self.current_ghost {
-            if input.starts_with(&self.ghost_input) {
-                let extra_typed = input.len() - self.ghost_input.len();
+            if let Some(extra) = input.strip_prefix(&self.ghost_input) {
                 // Verify the extra characters actually match the ghost text
-                if extra_typed < ghost.len()
-                    && ghost[..extra_typed] == input[self.ghost_input.len()..]
-                {
-                    // Trim consumed portion so accept() returns only the remaining suffix
-                    self.current_ghost = Some(ghost[extra_typed..].to_string());
-                    self.ghost_input = input.to_string();
-                    return false;
+                if let Some(remaining) = ghost.strip_prefix(extra) {
+                    if !remaining.is_empty() {
+                        // Trim consumed portion so accept() returns only the remaining suffix
+                        self.current_ghost = Some(remaining.to_string());
+                        self.ghost_input = input.to_string();
+                        return false;
+                    }
                 }
             }
         }
@@ -691,6 +690,50 @@ mod tests {
         // User types "git s" - ghost trimmed to "tatus"
         assert!(!c.on_input_changed("git s", 5));
         assert_eq!(c.ghost(), Some("tatus"));
+    }
+
+    #[test]
+    fn test_cjk_ghost_survives_matching_chinese_typing() {
+        let mut c = ShellCompleter::new();
+        c.on_input_changed("vim ", 1);
+        c.mark_sent(1, "vim ");
+
+        let resp = CompletionResponse {
+            sequence_id: 1,
+            suggestions: vec![CompletionSuggestion {
+                text: "vim 中文测试".to_string(),
+                confidence: 0.9,
+            }],
+        };
+        c.on_response(&resp, "vim ");
+        assert_eq!(c.ghost(), Some("中文测试"));
+
+        // Typing the next multi-byte character consumes it from the ghost.
+        assert!(!c.on_input_changed("vim 中", 2));
+        assert_eq!(c.ghost(), Some("文测试"));
+    }
+
+    /// Issue #702: pressing '.' after a CJK completion panicked because the
+    /// typed byte length sliced the ghost text at a non-char boundary.
+    #[test]
+    fn test_cjk_ghost_typing_ascii_dot_does_not_panic() {
+        let mut c = ShellCompleter::new();
+        c.on_input_changed("vim 中文", 1);
+        c.mark_sent(1, "vim 中文");
+
+        let resp = CompletionResponse {
+            sequence_id: 1,
+            suggestions: vec![CompletionSuggestion {
+                text: "vim 中文测试".to_string(),
+                confidence: 0.9,
+            }],
+        };
+        c.on_response(&resp, "vim 中文");
+        assert_eq!(c.ghost(), Some("测试"));
+
+        // Diverging byte length must clear the ghost instead of slicing mid-char.
+        assert!(c.on_input_changed("vim 中文.", 2));
+        assert!(c.ghost().is_none());
     }
 
     #[test]
