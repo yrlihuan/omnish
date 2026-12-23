@@ -57,7 +57,7 @@ impl GhostCompleter {
 
         for provider in &self.providers {
             if let Some(suggestion) = provider.suggest(input) {
-                if suggestion.len() > input.len() {
+                if suggestion.len() > input.len() && suggestion.starts_with(input) {
                     self.current_suggestion = Some(suggestion);
                     break;
                 }
@@ -71,7 +71,7 @@ impl GhostCompleter {
     fn ghost_suffix(&self) -> Option<&str> {
         self.current_suggestion
             .as_deref()
-            .map(|s| &s[self.current_input_len..])
+            .and_then(|s| s.get(self.current_input_len..))
             .filter(|s| !s.is_empty())
     }
 
@@ -181,5 +181,17 @@ mod tests {
         ];
         let mut c = GhostCompleter::new(providers);
         assert_eq!(c.update("/deb"), Some("hello"));
+    }
+
+    #[test]
+    fn test_completer_ignores_non_prefix_suggestion() {
+        struct BadProvider;
+        impl CompletionProvider for BadProvider {
+            fn suggest(&self, _input: &str) -> Option<String> {
+                Some("中文建议".to_string())
+            }
+        }
+        let mut c = GhostCompleter::new(vec![Box::new(BadProvider)]);
+        assert_eq!(c.update("vim x"), None);
     }
 }

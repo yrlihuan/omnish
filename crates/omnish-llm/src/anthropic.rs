@@ -364,7 +364,8 @@ impl LlmBackend for AnthropicBackend {
             let json: serde_json::Value = serde_json::from_str(&resp_text)
                 .map_err(|e| {
                     let preview = if resp_text.len() > 1000 {
-                        format!("{}...(truncated, total {} bytes)", &resp_text[..1000], resp_text.len())
+                        let cut = resp_text.floor_char_boundary(1000);
+                        format!("{}...(truncated, total {} bytes)", &resp_text[..cut], resp_text.len())
                     } else {
                         resp_text.clone()
                     };

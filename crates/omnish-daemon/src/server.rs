@@ -3825,7 +3825,7 @@ async fn handle_builtin_command(req: &Request, ctx: &HandlerCtx, llm_backend: &A
         let tid = tid.trim();
         if conv_mgr.delete_thread(tid) {
             return serde_json::json!({
-                "display": format!("Deleted conversation {}", &tid[..8.min(tid.len())]),
+                "display": format!("Deleted conversation {}", &tid[..tid.floor_char_boundary(8)]),
                 "deleted_thread_id": tid,
             });
         } else {
@@ -3854,7 +3854,7 @@ async fn handle_builtin_command(req: &Request, ctx: &HandlerCtx, llm_backend: &A
                     serde_json::json!({
                         "display": format!(
                             "Restored conversation {}",
-                            &tid[..8.min(tid.len())]
+                            &tid[..tid.floor_char_boundary(8)]
                         ),
                         "restored_thread_id": tid,
                     })

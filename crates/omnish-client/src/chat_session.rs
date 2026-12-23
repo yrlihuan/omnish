@@ -234,9 +234,14 @@ fn normalize_thread_name(raw: &str) -> String {
 /// e.g. "claude-sonnet-4-5-20250929" → "claude-sonnet-4-5"
 fn strip_date_suffix(model: &str) -> &str {
     if model.len() > 9 {
-        let suffix = &model[model.len() - 9..];
-        if suffix.starts_with('-') && suffix[1..].bytes().all(|b| b.is_ascii_digit()) {
-            return &model[..model.len() - 9];
+        let split = model.len() - 9;
+        if model.is_char_boundary(split) {
+            let suffix = &model[split..];
+            if let Some(digits) = suffix.strip_prefix('-') {
+                if digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return &model[..split];
+                }
+            }
         }
     }
     model
@@ -3696,7 +3701,9 @@ impl ChatSession {
                     MenuItem::TextInput {
                         label: "API key".to_string(),
                         value: if api_key.is_empty() { String::new() } else if api_key.len() > 8 {
-                            format!("{}...{}", &api_key[..4], &api_key[api_key.len()-4..])
+                            let head = &api_key[..api_key.floor_char_boundary(4)];
+                            let tail_start = api_key.ceil_char_boundary(api_key.len() - 4);
+                            format!("{}...{}", head, &api_key[tail_start..])
                         } else {
                             "****".to_string()
                         },
@@ -5168,6 +5175,14 @@ mod tests {
         assert_eq!(normalize_thread_name("  deploy  "), "deploy");
         assert_eq!(normalize_thread_name(""), "");
         assert_eq!(normalize_thread_name("   "), "");
+    }
+
+    #[test]
+    fn test_strip_date_suffix_handles_multibyte_models() {
+        assert_eq!(strip_date_suffix("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5");
+        // The last 9 bytes land inside an emoji/multi-byte character: must not panic.
+        assert_eq!(strip_date_suffix("claude-🌲-模型"), "claude-🌲-模型");
+        assert_eq!(strip_date_suffix("模型-20250929"), "模型");
     }
 
     #[test]
