@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.5 (2026-12-23)
+
+### Fixes
+- **client**: Fix a panic in Chinese ghost completion (#702). `on_input_changed` sliced the ghost text by the byte length of newly typed input; pressing `.` after a CJK suggestion cut inside a multi-byte character and crashed the client. The typed suffix is now matched with `strip_prefix`.
+- **tracker**: Bound pending command output lines for long-running commands (`watch`, `tail -f`, `top`, ...). Only the head/tail lines used for the summary are kept, making memory O(1) regardless of output volume.
+- **llm**: Truncate error-response previews on a char boundary instead of a fixed byte index, avoiding a panic on Chinese responses.
+- **client,daemon**: Guard remaining string slicing against multi-byte input in model date-suffix stripping, API key masking, thread id display, and non-prefix ghost completion providers.
+
 ## v0.9.4 (2026-11-30)
 
 ### Chores
