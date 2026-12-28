@@ -284,6 +284,31 @@ label = "Plugins"
 kind = "dynamic"
 source = "plugins"
 
+# ── Agent ────────────────────────────────────────────
+# This host's enable toggle and service status are expanded client-side from
+# client.toml [agent] enabled + local service state. Hosts is a read-only
+# list of currently online headless agents, injected by the daemon from
+# HostRegistry at ConfigQuery time.
+[[items]]
+path = "agent"
+label = "Agent"
+kind = "submenu"
+
+[[items]]
+path = "agent.this_host"
+label = "This host"
+kind = "submenu"
+
+[[items]]
+path = "agent.this_host._config"
+label = "_client:agent_config"
+kind = "label"
+
+[[items]]
+path = "agent.hosts"
+label = "Hosts"
+kind = "submenu"
+
 # ── Sandbox ──────────────────────────────────────────
 # Sandbox settings are entirely client-local (per-host).
 # The submenu is daemon-side for structure, but its contents come from

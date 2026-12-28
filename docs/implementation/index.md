@@ -160,7 +160,7 @@ LLM 后端抽象和实现，支持多种 LLM 提供商，提供统一的补全�
 - **自更新系统**：`/update` 透明自重启（execvp 恢复 PTY/session）、mtime 自动检测、协议级 UpdateCheck 轮询+后台下载+缓存机制
 - **多轮聊天模式**：ChatSession 驱动的多轮对话循环，线程懒创建、双前缀快速恢复、线程绑定与多会话保护、空闲自动关闭、ChatLayout 统一渲染、Ctrl-C 中断、聊天历史持久化、`/thread` 命令族（stats/sandbox/list/rename）、`/model [name]` 直接切换、`/compact` 完整压缩上下文（LLM 摘要，旧 log 保留）与 `/compact mini` 截断大 tool result、随消息发送 CWD 的 CLAUDE.md 项目指令
 - **插件包同步**：与守护进程同步本地 `plugins/` 目录，保留用户本地编辑的文件
-- **Headless agent（`omnish agent`）**：不依赖 PTY/TUI 的后台客户端，`~/.omnish/agent.lock` 单实例，连接守护进程发送 `HostHello` 注册/心跳并周期性同步插件包，日志与 panic 写入 `~/.omnish/logs/agent.log`；子命令 `install/enable/disable/status/uninstall` 管理用户级 service（Linux systemd user unit / macOS LaunchAgent），聊天命令 `/agent enable|disable|status|uninstall` 可在已连接 client 上直接本地安装/启停，不依赖 SSH
+- **Headless agent（`omnish agent`）**：不依赖 PTY/TUI 的后台客户端，`~/.omnish/agent.lock` 单实例，连接守护进程发送 `HostHello` 注册/心跳并周期性同步插件包，日志与 panic 写入 `~/.omnish/logs/agent.log`；子命令 `install/enable/disable/status/uninstall` 管理用户级 service（Linux systemd user unit / macOS LaunchAgent），聊天命令 `/agent enable|disable|status|uninstall` 可在已连接 client 上直接本地安装/启停，不依赖 SSH；`client.toml` 的 `[agent] enabled` 保存用户期望状态并由命令同步；`/config > Agent` 提供本机开关、配置与实际 service 状态检查/修复提示，以及基于 daemon `HostRegistry` 的在线主机列表
 - **Probe 系统**：可插拔数据收集器，静态 Probe 和动态 Probe，平台信息来自客户端上报
 - **主事件循环**：poll I/O 多路复用，stdin/PTY master 监控，DSR 过滤，前缀匹配计时，OSC 133 命令跟踪
 - **Polling 机制**：渐进式间隔（1-30s）后台探测任务，兼作连接心跳，差异更新 SessionUpdate，tmux/screen 窗口标题自动更新

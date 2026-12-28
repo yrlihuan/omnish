@@ -388,6 +388,31 @@ pub fn build_config_items(
     (items, handlers)
 }
 
+/// Build read-only Hosts entries from currently online headless agents.
+pub fn build_agent_items(agents: &[omnish_daemon::host_registry::HostAgent]) -> Vec<ConfigItem> {
+    if agents.is_empty() {
+        return vec![ConfigItem {
+            path: "agent.hosts._none".to_string(),
+            label: "No agents online".to_string(),
+            kind: ConfigItemKind::Label,
+            prefills: vec![],
+        }];
+    }
+    agents
+        .iter()
+        .enumerate()
+        .map(|(idx, agent)| ConfigItem {
+            path: format!("agent.hosts.{}", idx),
+            label: format!(
+                "{}@{}  online  {}  {}",
+                agent.user, agent.hostname, agent.platform, agent.version
+            ),
+            kind: ConfigItemKind::Label,
+            prefills: vec![],
+        })
+        .collect()
+}
+
 /// Build plugin config items from plugin metadata.
 fn build_plugin_items(
     config: &DaemonConfig,
@@ -1072,6 +1097,33 @@ mod tests {
     }
 
     #[test]
+    fn test_build_agent_items_lists_online_agents() {
+        let empty = build_agent_items(&[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].path, "agent.hosts._none");
+
+        let agents = vec![omnish_daemon::host_registry::HostAgent {
+            conn_id: 1,
+            user: "huan".to_string(),
+            hostname: "MBProM4HF-3.local".to_string(),
+            client_addr: None,
+            platform: "macos".to_string(),
+            os_version: "27".to_string(),
+            version: "0.9.5".to_string(),
+            capabilities: vec![],
+            last_seen_ms: 0,
+        }];
+        let items = build_agent_items(&agents);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "agent.hosts.0");
+        match &items[0].kind {
+            ConfigItemKind::Label => {}
+            _ => panic!("expected Label"),
+        }
+        assert!(items[0].label.contains("huan@MBProM4HF-3.local"));
+    }
+
+    #[test]
     fn test_build_config_items_includes_leaf_items() {
         let config = DaemonConfig::default();
         let (items, _handlers) = build_config_items(&config, &[], &[]);
@@ -1087,10 +1139,11 @@ mod tests {
     fn test_build_config_items_returns_handlers() {
         let config = DaemonConfig::default();
         let (_items, handlers) = build_config_items(&config, &[], &[]);
-        // Label-only submenus (llm, shell_completion, sandbox, llm.auto_compact) + dynamic
-        // placeholder (plugins) + handler submenus (add_backend, install_plugin)
+        // Label-only submenus (llm, shell_completion, sandbox, llm.auto_compact,
+        // agent, agent.this_host, agent.hosts) + dynamic placeholder (plugins) +
+        // handler submenus (add_backend, install_plugin).
         // Note: add_global_rule is now generated client-side
-        assert_eq!(handlers.len(), 7);
+        assert_eq!(handlers.len(), 10);
         let llm = handlers.iter().find(|h| h.path == "llm").unwrap();
         assert_eq!(llm.label, "LLM");
         assert_eq!(llm.handler, "");

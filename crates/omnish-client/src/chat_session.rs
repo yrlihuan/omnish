@@ -403,7 +403,7 @@ fn expand_client_placeholders(
                 let expanded = resolve_client_placeholder(
                     &item.path, key, sandbox, extra_handlers, global_rules, tool_params
                 );
-                if key == "sandbox_config" {
+                if key == "sandbox_config" || key == "agent_config" {
                     for it in &expanded {
                         local_paths.insert(it.path.clone());
                     }
@@ -438,8 +438,107 @@ fn resolve_client_placeholder(
         "sandbox_availability" => sandbox_availability_labels(base_path),
         "sandbox_config" => sandbox_config_items(base_path, sandbox),
         "sandbox_rules" => sandbox_local_rule_items(sandbox, extra_handlers, global_rules, tool_params),
+        "agent_config" => agent_config_items(base_path),
         _ => vec![],
     }
+}
+
+struct AgentUiText {
+    configured_enabled: bool,
+    configured_label: String,
+    service_label: String,
+    warning: Option<String>,
+}
+
+fn agent_ui_text() -> AgentUiText {
+    let snap = crate::agent_service::status_snapshot();
+    let configured_label = match &snap.configured_error {
+        Some(err) => format!("Configured (client.toml): error ({err})"),
+        None => format!(
+            "Configured (client.toml): {}",
+            if snap.configured_enabled { "enabled" } else { "disabled" }
+        ),
+    };
+    let yes_no_opt = |b: Option<bool>| match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let mut service_label = format!(
+        "Service: installed={}, enabled={}, active={}",
+        if snap.service.installed { "yes" } else { "no" },
+        yes_no_opt(snap.service.enabled),
+        yes_no_opt(snap.service.active),
+    );
+    if let Some(detail) = &snap.service.detail {
+        service_label.push_str(&format!(" (error: {detail})"));
+    }
+    AgentUiText {
+        configured_enabled: snap.configured_enabled,
+        configured_label,
+        service_label,
+        warning: snap.warning.clone(),
+    }
+}
+
+/// Expand the client-local headless agent settings: desired state from
+/// client.toml plus actual service status and a repair warning on mismatch.
+fn agent_config_items(base_path: &str) -> Vec<ConfigItem> {
+    let parent = base_path.rsplit_once('.').map(|(p, _)| p).unwrap_or(base_path);
+    let ui = agent_ui_text();
+    let mut items = vec![
+        ConfigItem {
+            path: format!("{}.__enabled", parent),
+            label: "Enable background agent".to_string(),
+            kind: ConfigItemKind::Toggle { value: ui.configured_enabled },
+            prefills: vec![],
+        },
+        ConfigItem {
+            path: format!("{}.__configured", parent),
+            label: ui.configured_label,
+            kind: ConfigItemKind::Label,
+            prefills: vec![],
+        },
+        ConfigItem {
+            path: format!("{}.__service", parent),
+            label: ui.service_label,
+            kind: ConfigItemKind::Label,
+            prefills: vec![],
+        },
+    ];
+    if let Some(warning) = ui.warning {
+        items.push(ConfigItem {
+            path: format!("{}.__warning", parent),
+            label: format!("Warning: {warning}"),
+            kind: ConfigItemKind::Label,
+            prefills: vec![],
+        });
+    }
+    items
+}
+
+/// Fresh menu children for the `Agent > This host` submenu after a toggle.
+fn agent_host_menu_items() -> Vec<widgets::menu::MenuItem> {
+    use widgets::menu::MenuItem;
+    let ui = agent_ui_text();
+    let mut items = vec![
+        MenuItem::Toggle {
+            label: crate::i18n::translate_label("Enable background agent"),
+            value: ui.configured_enabled,
+        },
+        MenuItem::Label {
+            label: crate::i18n::translate_label(&ui.configured_label),
+        },
+        MenuItem::Label {
+            label: crate::i18n::translate_label(&ui.service_label),
+        },
+    ];
+    if let Some(warning) = ui.warning {
+        items.push(MenuItem::Label {
+            label: crate::i18n::translate_label(&format!("Warning: {warning}")),
+        });
+    }
+    items
 }
 
 /// Generate Toggle + Select items for client-local sandbox config.
@@ -654,6 +753,42 @@ fn sandbox_local_rule_items(
     }
 
     items
+}
+
+/// Save a client-local agent toggle to client.toml, then try to apply it to
+/// the local service. The desired value is kept even if the service command
+/// fails, so the status/mismatch warning can prompt the user to repair.
+fn save_local_agent_config(schema_path: &str, value: &str) -> bool {
+    if !schema_path.ends_with(".__enabled") {
+        write_stdout(&format!(
+            "{RED}Unknown local agent config path: {}{RESET}{NEWLINE}",
+            schema_path
+        ));
+        return false;
+    }
+    let enabled = match value.parse::<bool>() {
+        Ok(b) => b,
+        Err(_) => {
+            write_stdout(&format!("{RED}Invalid boolean: {}{RESET}{NEWLINE}", value));
+            return false;
+        }
+    };
+    if let Err(e) = crate::agent_service::set_client_agent_enabled(enabled) {
+        write_stdout(&format!(
+            "{RED}Failed to save agent config: {:#}{RESET}{NEWLINE}",
+            e
+        ));
+        return false;
+    }
+    if let Err(e) = crate::agent_service::apply_service_state(enabled) {
+        notify_error(format!(
+            "agent.enabled saved as {}, but service update failed: {:#}. Run /agent {} to repair",
+            if enabled { "enabled" } else { "disabled" },
+            e,
+            if enabled { "enable" } else { "disable" },
+        ));
+    }
+    true
 }
 
 /// Save a client-local sandbox config change to client.toml and update the in-memory state.
@@ -3756,7 +3891,7 @@ impl ChatSession {
             }
         };
 
-        let result = widgets::menu::run_menu(crate::i18n::t("config.title"), &mut items, Some(&mut handler_callback), Some(&mut change_callback));
+        let result = widgets::menu::run_menu(crate::i18n::t("config.title"), &mut items, Some(&mut handler_callback), Some(&mut change_callback), None);
         match result {
             MenuResult::Done(changes) => {
                 // With on_change, only form-mode (handler submenu) changes remain here
@@ -4010,6 +4145,9 @@ impl ChatSession {
 
                 // Client-local paths: save to client.toml, skip RPC
                 if local_paths_ref.contains(&schema_path) {
+                    if schema_path.starts_with("agent.") {
+                        return save_local_agent_config(&schema_path, &change.value);
+                    }
                     return save_local_sandbox_config(&schema_path, &change.value, sandbox_state_ref);
                 }
 
@@ -4036,7 +4174,26 @@ impl ChatSession {
                 }
             };
 
-            widgets::menu::run_menu(crate::i18n::t("config.title"), &mut menu_items, Some(&mut handler_callback), Some(&mut change_callback))
+            let mut reload_callback = |breadcrumb: &[String]| -> Option<Vec<widgets::menu::MenuItem>> {
+                let agent = crate::i18n::translate_label("Agent");
+                let this_host = crate::i18n::translate_label("This host");
+                if breadcrumb.len() >= 2
+                    && breadcrumb[breadcrumb.len() - 2] == agent
+                    && breadcrumb[breadcrumb.len() - 1] == this_host
+                {
+                    Some(agent_host_menu_items())
+                } else {
+                    None
+                }
+            };
+
+            widgets::menu::run_menu(
+                crate::i18n::t("config.title"),
+                &mut menu_items,
+                Some(&mut handler_callback),
+                Some(&mut change_callback),
+                Some(&mut reload_callback),
+            )
         });
 
         // Show diff of changes on exit

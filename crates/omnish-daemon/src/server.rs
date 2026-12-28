@@ -1082,7 +1082,10 @@ async fn handle_message(
             let config = ctx.opts.daemon_config.read().unwrap().clone();
             let plugin_metas = ctx.plugin_mgr.config_meta();
             let clients = mgr.list_clients().await;
+            let agents: Vec<omnish_daemon::host_registry::HostAgent> =
+                ctx.host_registry.lock().await.list().into_iter().cloned().collect();
             let (mut items, handlers) = crate::config_schema::build_config_items(&config, &plugin_metas, &clients);
+            items.extend(crate::config_schema::build_agent_items(&agents));
             // Inject tool param metadata so the client can offer Select pickers
             // for Plugin / Param name in sandbox rule forms.
             items.push(crate::config_schema::build_tool_params_item(&ctx.tool_registry));

@@ -276,7 +276,7 @@ pub fn render_tool_header_full_with_spinner(icon: &omnish_protocol::message::Sta
 }
 
 /// Collapse newlines (and surrounding whitespace) into a single space.
-fn collapse_newlines(s: &str) -> String {
+pub(crate) fn collapse_newlines(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut prev_was_newline = false;
     for ch in s.chars() {
