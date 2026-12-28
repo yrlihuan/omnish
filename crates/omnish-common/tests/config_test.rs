@@ -18,6 +18,13 @@ command_prefix = ":"
     assert_eq!(config.shell.command, "/bin/bash");
     assert_eq!(config.shell.command_prefix, ":");
     assert_eq!(config.daemon_addr, "/tmp/omnish.sock");
+    assert!(!config.agent.enabled);
+}
+
+#[test]
+fn test_parse_client_config_agent_enabled() {
+    let config: ClientConfig = toml::from_str("[agent]\nenabled = true\n").unwrap();
+    assert!(config.agent.enabled);
 }
 
 #[test]

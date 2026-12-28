@@ -37,6 +37,10 @@ type MenuExitHandler<'a> = Option<&'a mut dyn FnMut(&str, Vec<MenuChange>) -> Op
 /// Returns `true` if the change was saved successfully, `false` to revert.
 type MenuChangeHandler<'a> = Option<&'a mut dyn FnMut(&MenuChange) -> bool>;
 
+/// Callback invoked after an accepted non-form change, to reload the current
+/// menu level's items (e.g. derived status labels that depend on the change).
+type MenuReloadHandler<'a> = Option<&'a mut dyn FnMut(&[String]) -> Option<Vec<MenuItem>>>;
+
 /// A single menu item.
 #[derive(Clone)]
 pub enum MenuItem {
@@ -118,6 +122,44 @@ fn next_interactive(items: &[MenuItem], from: usize, forward: bool) -> Option<us
     }
 }
 
+fn all_labels(items: &[MenuItem]) -> bool {
+    !items.is_empty() && items.iter().all(|item| matches!(item, MenuItem::Label { .. }))
+}
+
+/// Next cursor position. Pure-Label menus scroll one item at a time so long
+/// read-only lists remain navigable; mixed menus skip Label items.
+fn next_cursor(items: &[MenuItem], from: usize, forward: bool) -> Option<usize> {
+    if all_labels(items) {
+        if forward {
+            if from + 1 < items.len() { Some(from + 1) } else { None }
+        } else if from > 0 {
+            Some(from - 1)
+        } else {
+            None
+        }
+    } else {
+        next_interactive(items, from, forward)
+    }
+}
+
+/// Move the cursor and adjust the viewport offset for scrolling.
+fn move_cursor(
+    items: &[MenuItem],
+    cursor: usize,
+    scroll_offset: usize,
+    forward: bool,
+) -> Option<(usize, usize)> {
+    let next = next_cursor(items, cursor, forward)?;
+    let vis = visible_count(items.len());
+    let mut new_scroll = scroll_offset;
+    if next < new_scroll {
+        new_scroll = next;
+    } else if next >= new_scroll + vis {
+        new_scroll = next - vis + 1;
+    }
+    Some((next, new_scroll))
+}
+
 /// Result returned when the widget exits.
 pub enum MenuResult {
     /// User exited normally (ESC at top level). Contains all modified values.
@@ -142,7 +184,7 @@ fn visible_count(total: usize) -> usize {
 }
 
 /// Render a menu item line. All values/indicators shown inline after label.
-fn render_menu_item(item: &MenuItem, selected: bool) -> String {
+fn render_menu_item(item: &MenuItem, selected: bool, cols: u16) -> String {
     let indent = "  ";
     let label = item.label();
 
@@ -174,13 +216,17 @@ fn render_menu_item(item: &MenuItem, selected: bool) -> String {
         MenuItem::Label { .. } => String::new(),
     };
 
-    // Label items render in dim gray, never highlighted.
-    // If the label already contains ANSI escape codes, render it raw.
+    // Label items render in dim gray, never highlighted. Collapse newlines
+    // (e.g. multi-line TOML parse errors) then clamp to a single terminal line
+    // so wrapping does not break row-based cleanup/redraw.
     if matches!(item, MenuItem::Label { .. }) {
-        if label.contains('\x1b') {
-            return format!("\r  {}{RESET}\x1b[K", label);
+        let available = (cols as usize).saturating_sub(indent.len());
+        let collapsed = crate::display::collapse_newlines(label);
+        let label = crate::display::truncate_cols(&collapsed, available);
+        if item.label().contains('\x1b') {
+            return format!("\r{indent}{}{RESET}\x1b[K", label);
         }
-        return format!("\r  {GRAY}{}{RESET}\x1b[K", label);
+        return format!("\r{indent}{GRAY}{}{RESET}\x1b[K", label);
     }
 
     // Button items render without brackets, aligned with other items.
@@ -284,7 +330,7 @@ fn render_full(
     // Visible items
     let end = (scroll_offset + vis).min(items.len());
     for (i, item) in items.iter().enumerate().take(end).skip(scroll_offset) {
-        out.push_str(&render_menu_item(item, i == cursor));
+        out.push_str(&render_menu_item(item, i == cursor, cols));
         if i < end - 1 {
             out.push_str(NEWLINE);
         }
@@ -614,6 +660,20 @@ fn resolve_level<'a>(items: &'a mut [MenuItem], nav_stack: &[NavEntry]) -> &'a m
     level
 }
 
+fn resolve_level_mut<'a>(
+    items: &'a mut Vec<MenuItem>,
+    nav_stack: &[NavEntry],
+) -> &'a mut Vec<MenuItem> {
+    let mut level = items;
+    for nav in nav_stack {
+        level = match &mut level[nav.parent_index] {
+            MenuItem::Submenu { children, .. } => children,
+            _ => unreachable!(),
+        };
+    }
+    level
+}
+
 // ── Main menu loop ──────────────────────────────────────────────────────
 
 /// Run the multi-level menu widget. Returns changes made or Cancelled.
@@ -628,6 +688,7 @@ pub fn run_menu(
     items: &mut Vec<MenuItem>,
     mut on_handler_exit: MenuExitHandler,
     mut on_change: MenuChangeHandler,
+    mut on_reload: MenuReloadHandler,
 ) -> MenuResult {
     if items.is_empty() {
         return MenuResult::Done(vec![]);
@@ -808,15 +869,16 @@ pub fn run_menu(
                         let vis = visible_count(current_items.len());
                         match seq[1] {
                             b'A' if cursor > 0 => {
-                                if let Some(next) = next_interactive(current_items, cursor, false) {
+                                if let Some((next, new_scroll)) = move_cursor(current_items, cursor, scroll_offset, false) {
                                     let old_cursor = cursor;
+                                    let old_scroll = scroll_offset;
                                     cursor = next;
-                                    if cursor < scroll_offset {
-                                        scroll_offset = cursor;
+                                    scroll_offset = new_scroll;
+                                    if scroll_offset != old_scroll {
                                         let bc = breadcrumb_parts.join(" > ");
                                         full_redraw(&bc, current_items, cursor, cols, scroll_offset, vis, notice_line(&notice, cols).as_deref());
                                     } else {
-                                        incremental_redraw(current_items, cursor, old_cursor, vis, scroll_offset);
+                                        incremental_redraw(current_items, cursor, old_cursor, vis, scroll_offset, cols);
                                     }
                                     if in_form_mode && form_auto_edit_active && matches!(current_items[cursor], MenuItem::TextInput { .. }) {
                                         pending_auto_edit = true;
@@ -828,15 +890,16 @@ pub fn run_menu(
                                 }
                             }
                             b'B' if cursor < current_items.len().saturating_sub(1) => {
-                                if let Some(next) = next_interactive(current_items, cursor, true) {
+                                if let Some((next, new_scroll)) = move_cursor(current_items, cursor, scroll_offset, true) {
                                     let old_cursor = cursor;
+                                    let old_scroll = scroll_offset;
                                     cursor = next;
-                                    if cursor >= scroll_offset + vis {
-                                        scroll_offset = cursor - vis + 1;
+                                    scroll_offset = new_scroll;
+                                    if scroll_offset != old_scroll {
                                         let bc = breadcrumb_parts.join(" > ");
                                         full_redraw(&bc, current_items, cursor, cols, scroll_offset, vis, notice_line(&notice, cols).as_deref());
                                     } else {
-                                        incremental_redraw(current_items, cursor, old_cursor, vis, scroll_offset);
+                                        incremental_redraw(current_items, cursor, old_cursor, vis, scroll_offset, cols);
                                     }
                                     if in_form_mode && form_auto_edit_active && matches!(current_items[cursor], MenuItem::TextInput { .. }) {
                                         pending_auto_edit = true;
@@ -919,6 +982,7 @@ pub fn run_menu(
                 let vis = visible_count(current_items.len());
                 let cursor_vis_pos = cursor - scroll_offset;
                 let row_from_bottom = lines_below_cursor(vis, cursor_vis_pos);
+                let mut pending_reload: Option<Vec<MenuItem>> = None;
 
                 match &mut current_items[cursor] {
                     MenuItem::Submenu { label, children, form_mode, submit_label, .. } => {
@@ -970,8 +1034,17 @@ pub fn run_menu(
                         if !accepted {
                             *value = !*value;
                         }
+                        if accepted && !in_form_mode {
+                            if let Some(ref mut reload) = on_reload {
+                                if let Some(new_items) = reload(&breadcrumb_parts) {
+                                    pending_reload = Some(new_items);
+                                }
+                            }
+                        }
 
-                        if in_form_mode && cursor < current_items.len() - 1 {
+                        if pending_reload.is_some() {
+                            // Current level will be replaced and redrawn below.
+                        } else if in_form_mode && cursor < current_items.len() - 1 {
                             // Form mode: advance to next interactive item
                             cursor = next_interactive(current_items, cursor, true).unwrap_or(cursor);
                             if cursor >= scroll_offset + vis {
@@ -992,7 +1065,7 @@ pub fn run_menu(
                             // the callback rejected the change: callbacks report
                             // errors through menu_notice, not stdout, #693)
                             common::write_stdout(format!("\x1b[{}A", row_from_bottom).as_bytes());
-                            let line = render_menu_item(&current_items[cursor], true);
+                            let line = render_menu_item(&current_items[cursor], true, cols);
                             common::write_stdout(line.as_bytes());
                             common::write_stdout(format!("\x1b[{}B", row_from_bottom).as_bytes());
                         }
@@ -1189,6 +1262,27 @@ pub fn run_menu(
                         continue;
                     }
                 }
+
+                if let Some(new_items) = pending_reload.take() {
+                    let cleanup = render_cleanup(last_item_count);
+                    common::write_stdout(cleanup.as_bytes());
+                    let level = resolve_level_mut(items, &nav_stack);
+                    *level = new_items;
+                    cursor = first_interactive(level);
+                    scroll_offset = 0;
+                    last_item_count = level.len();
+                    let bc = breadcrumb_parts.join(" > ");
+                    let full = render_full(
+                        &bc,
+                        level,
+                        cursor,
+                        cols,
+                        scroll_offset,
+                        notice_line(&notice, cols).as_deref(),
+                    );
+                    common::write_stdout(full.as_bytes());
+                    continue;
+                }
             }
             _ => {}
         }
@@ -1258,11 +1352,12 @@ fn incremental_redraw(
     old_cursor: usize,
     vis: usize,
     scroll_offset: usize,
+    cols: u16,
 ) {
     let old_vis_pos = old_cursor - scroll_offset;
     let up_to_old = lines_below_cursor(vis, old_vis_pos);
     common::write_stdout(format!("\x1b[{}A", up_to_old).as_bytes());
-    let line = render_menu_item(&items[old_cursor], false);
+    let line = render_menu_item(&items[old_cursor], false, cols);
     common::write_stdout(line.as_bytes());
 
     // Cursor may skip over Label items, so compute the actual distance.
@@ -1272,7 +1367,7 @@ fn incremental_redraw(
     } else {
         common::write_stdout(format!("\x1b[{}B", delta).as_bytes());
     }
-    let line = render_menu_item(&items[new_cursor], true);
+    let line = render_menu_item(&items[new_cursor], true, cols);
     common::write_stdout(line.as_bytes());
 
     let new_vis_pos = new_cursor - scroll_offset;
@@ -1331,7 +1426,7 @@ mod tests {
             form_mode: false,
             submit_label: None,
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("LLM \u{25b8}"));
     }
@@ -1343,7 +1438,7 @@ mod tests {
             label: "Enabled".to_string(),
             value: true,
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("Enabled"));
         assert!(text.contains("[ON]"));
@@ -1356,7 +1451,7 @@ mod tests {
             label: "Enabled".to_string(),
             value: false,
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("[OFF]"));
     }
@@ -1369,7 +1464,7 @@ mod tests {
             selected: 0,
             prefills: vec![],
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("Backend [claude]"));
     }
@@ -1380,7 +1475,7 @@ mod tests {
             label: "Proxy".to_string(),
             value: "http://proxy:8080".to_string(),
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("Proxy \"http://proxy:8080\""));
     }
@@ -1392,7 +1487,7 @@ mod tests {
             label: "Proxy".to_string(),
             value: String::new(),
         };
-        let line = render_menu_item(&item, false);
+        let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
         assert!(text.contains("Proxy"));
         assert!(text.contains("(empty)"));
@@ -1486,7 +1581,7 @@ mod tests {
 
     #[test]
     fn test_empty_menu_returns_done() {
-        let result = run_menu("Empty", &mut vec![], None, None);
+        let result = run_menu("Empty", &mut vec![], None, None, None);
         match result {
             MenuResult::Done(changes) => assert!(changes.is_empty()),
             MenuResult::Cancelled => panic!("Expected Done"),
@@ -1564,5 +1659,107 @@ mod tests {
         // Expected column: prefix(4) + 10 = 14.
         let col = edit_cursor_col("X", "0123456789abcdef", 16, 15);
         assert_eq!(col, 14);
+    }
+
+    #[test]
+    fn test_label_only_menu_scrolls_through_eleven_items() {
+        let items: Vec<MenuItem> = (0..11)
+            .map(|i| MenuItem::Label { label: format!("host {i}") })
+            .collect();
+        let vis = visible_count(items.len());
+        assert_eq!(vis, 10);
+
+        let mut cursor = first_interactive(&items);
+        let mut scroll = 0usize;
+        assert_eq!(cursor, 0);
+
+        // Move down to the 11th item; the viewport must scroll to reveal it.
+        for _ in 0..10 {
+            let (next_cursor, next_scroll) =
+                move_cursor(&items, cursor, scroll, true).expect("down");
+            cursor = next_cursor;
+            scroll = next_scroll;
+        }
+        assert_eq!(cursor, 10);
+        assert_eq!(scroll, 11 - vis);
+        assert!(move_cursor(&items, cursor, scroll, true).is_none());
+
+        // Move back up to the first item; viewport returns to the top.
+        while cursor > 0 {
+            let (next_cursor, next_scroll) =
+                move_cursor(&items, cursor, scroll, false).expect("up");
+            cursor = next_cursor;
+            scroll = next_scroll;
+        }
+        assert_eq!(cursor, 0);
+        assert_eq!(scroll, 0);
+        assert!(move_cursor(&items, cursor, scroll, false).is_none());
+    }
+
+    #[test]
+    fn test_mixed_menu_skips_labels() {
+        let items = vec![
+            MenuItem::Label { label: "hint".into() },
+            MenuItem::Toggle { label: "one".into(), value: true },
+            MenuItem::Label { label: "hint2".into() },
+            MenuItem::Toggle { label: "two".into(), value: false },
+        ];
+        assert_eq!(next_cursor(&items, 0, true), Some(1));
+        assert_eq!(next_cursor(&items, 1, true), Some(3));
+        assert_eq!(next_cursor(&items, 3, true), None);
+        assert_eq!(next_cursor(&items, 3, false), Some(1));
+    }
+
+    #[test]
+    fn test_warning_label_fits_80_cols_and_cleanup_removes_it() {
+        let warning = "Warning: enabled in config; service not installed; run /agent enable";
+        let items = vec![
+            MenuItem::Toggle { label: "Enable background agent".into(), value: true },
+            MenuItem::Label { label: "Configured (client.toml): enabled".into() },
+            MenuItem::Label { label: "Service: installed=no, enabled=no, active=no".into() },
+            MenuItem::Label { label: warning.into() },
+        ];
+
+        let rendered = render_full("Config > Agent > This host", &items, 0, 80, 0, None);
+        assert!(rendered.contains("run /agent enable"), "repair command should remain visible");
+        for line in rendered.split(NEWLINE) {
+            assert!(
+                crate::display::display_width(line) <= 80,
+                "rendered line exceeds 80 columns: {:?}",
+                line
+            );
+        }
+
+        // Every item occupies exactly one line, so cleanup moves up total_lines - 1.
+        let cleanup = render_cleanup(items.len());
+        assert_eq!(
+            cleanup,
+            format!("\x1b[{}A\r\x1b[J", total_lines(items.len()) - 1)
+        );
+
+        // A very long label is also clamped to one line.
+        let long = MenuItem::Label { label: "x".repeat(200) };
+        let line = render_menu_item(&long, false, 80);
+        assert!(crate::display::display_width(&line) <= 80);
+    }
+
+    #[test]
+    fn test_multiline_label_collapsed_before_truncation() {
+        let label = "Configured (client.toml): error (TOML parse error at line 2, column 11\n  |\nenabled = xxx\n  |           ^^\ninvalid string)";
+        let item = MenuItem::Label { label: label.into() };
+        let line = render_menu_item(&item, false, 80);
+        assert!(!line.contains('\n'), "label must not contain newline: {:?}", line);
+        assert_eq!(line.matches('\r').count(), 1, "only the cursor-return prefix expected");
+        assert!(crate::display::display_width(&line) <= 80);
+        assert!(line.contains("TOML parse error"));
+
+        let items = vec![item];
+        let full = render_full("Config > Agent > This host", &items, 0, 80, 0, None);
+        let short_items = vec![MenuItem::Label { label: "short".into() }];
+        let full_short = render_full("Config > Agent > This host", &short_items, 0, 80, 0, None);
+        assert_eq!(full.matches('\n').count(), full_short.matches('\n').count());
+        for rendered_line in full.split(NEWLINE) {
+            assert!(crate::display::display_width(rendered_line) <= 80);
+        }
     }
 }

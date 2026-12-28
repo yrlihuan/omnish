@@ -81,8 +81,48 @@ pub fn split_key_path(key: &str) -> Vec<String> {
     segments
 }
 
+fn set_table_leaf(
+    table: &mut toml_edit::Table,
+    leaf: &str,
+    value: toml_edit::Item,
+) -> anyhow::Result<()> {
+    // Preserve the existing value's decor (prefix/suffix whitespace and line
+    // comments) when updating a scalar leaf.
+    let existing_decor = table
+        .get(leaf)
+        .and_then(|item| item.as_value())
+        .map(|v| v.decor().clone());
+    if let (Some(decor), Some(mut new_value)) = (existing_decor, value.as_value().cloned()) {
+        *new_value.decor_mut() = decor;
+        table[leaf] = toml_edit::Item::Value(new_value);
+        return Ok(());
+    }
+    table[leaf] = value;
+    Ok(())
+}
+
+fn set_inline_leaf(
+    inline: &mut toml_edit::InlineTable,
+    leaf: &str,
+    value: toml_edit::Item,
+) -> anyhow::Result<()> {
+    let mut new_value = value
+        .into_value()
+        .map_err(|_| anyhow::anyhow!("{} is not a value", leaf))?;
+    if let Some(existing) = inline.get(leaf) {
+        *new_value.decor_mut() = existing.decor().clone();
+        if let Some(slot) = inline.get_mut(leaf) {
+            *slot = new_value;
+        }
+        return Ok(());
+    }
+    inline.insert(leaf.to_string(), new_value);
+    Ok(())
+}
+
 /// Set a nested key inside an already-parsed `DocumentMut`.
-/// Intermediate tables are created as needed.
+/// Intermediate tables are created as needed. Inline tables are updated in
+/// place at the final parent level (or converted if nested deeper).
 pub fn set_toml_nested_in_doc(
     doc: &mut toml_edit::DocumentMut,
     key: &str,
@@ -90,21 +130,40 @@ pub fn set_toml_nested_in_doc(
 ) -> anyhow::Result<()> {
     let segments = split_key_path(key);
     if segments.len() == 1 {
-        doc[&segments[0]] = value;
-    } else {
-        let (parents, leaf) = segments.split_at(segments.len() - 1);
-        let mut table = doc.as_table_mut();
-        for seg in parents {
-            if !table.contains_key(seg) {
-                table.insert(seg, toml_edit::Item::Table(toml_edit::Table::new()));
-            }
-            table = table[seg.as_str()]
-                .as_table_mut()
-                .ok_or_else(|| anyhow::anyhow!("{} is not a table", seg))?;
-        }
-        table[&leaf[0]] = value;
+        set_table_leaf(doc.as_table_mut(), &segments[0], value)?;
+        return Ok(());
     }
-    Ok(())
+    let (parents, leaf) = segments.split_at(segments.len() - 1);
+    let mut table = doc.as_table_mut();
+    for (idx, seg) in parents.iter().enumerate() {
+        let is_last_parent = idx + 1 == parents.len();
+        if !table.contains_key(seg) {
+            table.insert(seg.as_str(), toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        if is_last_parent && matches!(table.get(seg), Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(_)))) {
+            if let Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) =
+                table.get_mut(seg)
+            {
+                return set_inline_leaf(inline, &leaf[0], value);
+            }
+        } else if !is_last_parent
+            && matches!(table.get(seg), Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(_))))
+        {
+            if let Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) =
+                table.remove(seg)
+            {
+                table.insert(seg.as_str(), toml_edit::Item::Table(inline.into_table()));
+            }
+        }
+        let item = table
+            .get_mut(seg)
+            .ok_or_else(|| anyhow::anyhow!("{} missing after insert", seg))?;
+        table = match item {
+            toml_edit::Item::Table(t) => t,
+            _ => return Err(anyhow::anyhow!("{} is not a table", seg)),
+        };
+    }
+    set_table_leaf(table, &leaf[0], value)
 }
 
 fn set_toml_value_nested_inner(
@@ -511,6 +570,28 @@ mod tests {
         let err = replace_in_toml_array(&path, "sandbox.plugins.bash.permit_rules", 0, "x");
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn test_set_nested_in_inline_table() {
+        let mut doc = "agent = { enabled = false }\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        set_toml_nested_in_doc(&mut doc, "agent.enabled", toml_edit::value(true)).unwrap();
+        let out = doc.to_string();
+        assert!(out.contains("agent = {"), "inline table style should be preserved: {out}");
+        let parsed: toml_edit::DocumentMut = out.parse().unwrap();
+        assert_eq!(parsed["agent"]["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn test_set_nested_preserves_inline_comment_and_decor() {
+        let mut doc = "[agent]\nenabled = false # keep this comment\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        set_toml_nested_in_doc(&mut doc, "agent.enabled", toml_edit::value(true)).unwrap();
+        let out = doc.to_string();
+        assert!(out.contains("enabled = true # keep this comment"), "got: {out}");
     }
 
     #[test]

@@ -154,6 +154,17 @@ pub struct ClientConfig {
     pub onboarded: bool,
     #[serde(default)]
     pub sandbox: ClientSandboxConfig,
+    #[serde(default)]
+    pub agent: AgentConfig,
+}
+
+/// Client-local headless agent settings. `enabled` is the user's desired
+/// state; the actual per-user service is managed separately and may need
+/// repair if they diverge.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct AgentConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// Client-local sandbox settings. Per-host because sandbox capability
@@ -203,6 +214,7 @@ impl Default for ClientConfig {
             client_addr: None,
             onboarded: false,
             sandbox: ClientSandboxConfig::default(),
+            agent: AgentConfig::default(),
         }
     }
 }
