@@ -24,6 +24,7 @@ pub mod push;
 pub mod disconnect_sweep;
 pub mod file_watcher;
 pub mod formatter_mgr;
+pub mod host_registry;
 pub mod house_keeping;
 pub mod llm_pool;
 pub mod hourly_summary;

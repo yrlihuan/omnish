@@ -1,4 +1,6 @@
 // crates/omnish-client/src/main.rs
+mod agent;
+mod agent_service;
 mod chat_session;
 mod client_plugin;
 mod command;
@@ -537,6 +539,11 @@ async fn download_and_extract_update(
 /// the same-host case: daemon and client sharing `~/.omnish/plugins/`
 /// see identical content, both sides compute the same checksum, and
 /// `available` is naturally false - no self-mutating download+extract.
+/// Timeout for a single plugin-sync request or stream chunk. Bounds the
+/// check call and download stream so a stalled connection cannot hang the
+/// caller (notably the headless agent's sync task).
+const PLUGIN_SYNC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn sync_plugin_bundle(rpc: &RpcClient, hostname: &str) -> anyhow::Result<()> {
     let omnish_dir = omnish_common::config::omnish_dir();
     let plugins_dir = omnish_dir.join("plugins");
@@ -548,10 +555,16 @@ async fn sync_plugin_bundle(rpc: &RpcClient, hostname: &str) -> anyhow::Result<(
       .context("plugin_sync: local build")?;
     let current_checksum = local_bundle.checksum.clone();
 
-    let info = rpc.call(Message::PluginSyncCheck {
-        current_checksum: current_checksum.clone(),
-        hostname: hostname.to_string(),
-    }).await.context("plugin_sync: check")?;
+    let info = tokio::time::timeout(
+        PLUGIN_SYNC_IO_TIMEOUT,
+        rpc.call(Message::PluginSyncCheck {
+            current_checksum: current_checksum.clone(),
+            hostname: hostname.to_string(),
+        }),
+    )
+    .await
+    .context("plugin_sync: check timed out")?
+    .context("plugin_sync: check")?;
 
     let (daemon_checksum, available, total_size) = match info {
         Message::PluginSyncInfo { checksum, available, total_size } => (checksum, available, total_size),
@@ -586,16 +599,26 @@ async fn download_plugin_bundle(
     hostname: &str,
     expected_checksum: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut rx = rpc.call_stream(Message::PluginSyncRequest {
-        hostname: hostname.to_string(),
-    }).await.context("plugin_sync: call_stream")?;
+    let mut rx = tokio::time::timeout(
+        PLUGIN_SYNC_IO_TIMEOUT,
+        rpc.call_stream(Message::PluginSyncRequest {
+            hostname: hostname.to_string(),
+        }),
+    )
+    .await
+    .context("plugin_sync: call_stream timed out")?
+    .context("plugin_sync: call_stream")?;
 
     let mut bytes: Vec<u8> = Vec::new();
     let mut chunk_count = 0u32;
     let mut first_checksum = String::new();
     let mut got_done = false;
 
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let next = tokio::time::timeout(PLUGIN_SYNC_IO_TIMEOUT, rx.recv())
+            .await
+            .context("plugin_sync: recv timed out")?;
+        let Some(msg) = next else { break };
         match msg {
             Message::UpdateChunk { seq, total_size: _, checksum, data, done, error } => {
                 if let Some(err) = error {
@@ -729,6 +752,11 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("omnish {}", omnish_common::VERSION);
         return Ok(());
+    }
+
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("agent") {
+        return agent::run_cli(&raw_args[2..]).await;
     }
 
     // Initialize file-based tracing for debugging (does not write to stderr/stdout to avoid PTY interference)

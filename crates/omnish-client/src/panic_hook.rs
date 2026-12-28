@@ -14,6 +14,7 @@ use omnish_transport::rpc_client::RpcClient;
 use std::cell::Cell;
 use std::io::Write;
 use std::os::fd::RawFd;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,6 +25,14 @@ thread_local! {
 
 /// Terminal settings from before raw mode, restored on a fatal panic.
 static TERMINAL: OnceLock<(RawFd, libc::termios)> = OnceLock::new();
+
+/// Override the panic report path (the headless agent uses logs/agent.log).
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set the panic report file before installing the hook.
+pub fn set_log_file(path: impl Into<PathBuf>) {
+    let _ = LOG_FILE.set(path.into());
+}
 
 /// What a fatal panic needs to end the session on the daemon.
 struct SessionInfo {
@@ -129,7 +138,13 @@ fn format_report(
 }
 
 fn write_report(report: &str) {
-    let path = omnish_common::config::omnish_dir().join("client.log");
+    let path = LOG_FILE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| omnish_common::config::omnish_dir().join("client.log"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(report.as_bytes());
         let _ = f.flush();

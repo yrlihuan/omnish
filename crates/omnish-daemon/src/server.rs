@@ -1,5 +1,6 @@
 use anyhow::Result;
 use omnish_daemon::conversation_mgr::{host_change_event, ConversationManager, ThreadMeta};
+use omnish_daemon::host_registry::{new_host_registry, HostRegistry};
 use omnish_daemon::plugin::{PluginManager, PluginType};
 use omnish_daemon::session_mgr::SessionManager;
 use omnish_daemon::task_mgr::TaskManager;
@@ -370,6 +371,7 @@ struct HandlerCtx {
     io_requests: Arc<AtomicU64>,
     io_bytes: Arc<AtomicU64>,
     push_registry: PushRegistry,
+    host_registry: HostRegistry,
 }
 
 impl HandlerCtx {
@@ -398,6 +400,8 @@ pub struct DaemonServer {
     update_cache: Arc<omnish_daemon::update_cache::UpdateCache>,
     plugin_bundler: Arc<omnish_daemon::plugin_bundle::PluginBundler>,
     pub push_registry: PushRegistry,
+    /// Online headless client agents, keyed by (user, normalized hostname).
+    pub host_registry: HostRegistry,
 }
 
 /// Shallow-merge params into a JSON object. Source keys overwrite target keys.
@@ -673,6 +677,7 @@ impl DaemonServer {
             update_cache,
             plugin_bundler,
             push_registry,
+            host_registry: new_host_registry(),
         }
     }
 
@@ -800,6 +805,7 @@ impl DaemonServer {
             io_requests,
             io_bytes,
             push_registry: self.push_registry.clone(),
+            host_registry: self.host_registry.clone(),
         });
 
         // Mark sessions whose transport connection just dropped as pending
@@ -808,10 +814,18 @@ impl DaemonServer {
         // restart, network blip) don't trip a false positive.
         let on_disconnect: omnish_transport::rpc_server::OnDisconnect = {
             let mgr = self.session_mgr.clone();
+            let hosts = self.host_registry.clone();
             Arc::new(move |conn_id: u64| {
                 let mgr = mgr.clone();
+                let hosts = hosts.clone();
                 Box::pin(async move {
                     let _ = mgr.mark_conn_disconnected(conn_id).await;
+                    for agent in hosts.lock().await.remove_conn(conn_id) {
+                        tracing::info!(
+                            "host agent disconnected: user={} host={} conn#{}",
+                            agent.user, agent.hostname, conn_id
+                        );
+                    }
                 })
             })
         };
@@ -1125,6 +1139,21 @@ async fn handle_message(
         }
         Message::PluginSyncRequest { hostname } => {
             handle_plugin_sync_request(hostname, ctx, tx).await;
+        }
+        Message::HostHello(hello) => {
+            let conn_id = omnish_transport::rpc_server::CONN_ID
+                .try_with(|id| *id)
+                .ok();
+            if let Some(conn_id) = conn_id {
+                let agent = ctx.host_registry.lock().await.register(conn_id, hello);
+                tracing::info!(
+                    "host agent registered: user={} host={} conn#{} version={} platform={} capabilities={:?}",
+                    agent.user, agent.hostname, conn_id, agent.version, agent.platform, agent.capabilities
+                );
+            } else {
+                tracing::warn!("HostHello outside a connection context; ignoring");
+            }
+            let _ = tx.send(Message::Ack).await;
         }
         _ => {
             let _ = tx.send(Message::Ack).await;

@@ -4,7 +4,7 @@
 
 ## 模块概述
 
-omnish-protocol 定义了客户端和守护进程之间交换的消息类型，使用bincode进行二进制序列化。协议包含一个简单的帧格式，每个帧包含请求ID和消息负载，使用魔术字节"OS"(0x4F 0x53)进行验证。当前协议版本为v26（`PROTOCOL_VERSION = 26`），最低兼容版本为v25（`MIN_COMPATIBLE_VERSION = 25`）。服务器在认证阶段检查对端版本是否 >= MIN_COMPATIBLE_VERSION，配合帧反序列化失败时的跳过机制，实现新旧版本共存。
+omnish-protocol 定义了客户端和守护进程之间交换的消息类型，使用bincode进行二进制序列化。协议包含一个简单的帧格式，每个帧包含请求ID和消息负载，使用魔术字节"OS"(0x4F 0x53)进行验证。当前协议版本为v27（`PROTOCOL_VERSION = 27`），最低兼容版本为v25（`MIN_COMPATIBLE_VERSION = 25`）。服务器在认证阶段检查对端版本是否 >= MIN_COMPATIBLE_VERSION，配合帧反序列化失败时的跳过机制，实现新旧版本共存。
 
 ## 重要数据结构
 
@@ -457,7 +457,7 @@ let restored_frame = Frame::from_bytes(&frame_bytes).unwrap();
 
 ## 协议版本管理
 
-协议版本通过`PROTOCOL_VERSION`（当前值26）和`MIN_COMPATIBLE_VERSION`（当前值25）两个常量定义。服务器接受对端版本 >= MIN_COMPATIBLE_VERSION 的连接。`versions_compatible(my_min, peer_version)` 函数封装此判断。
+协议版本通过`PROTOCOL_VERSION`（当前值27）和`MIN_COMPATIBLE_VERSION`（当前值25）两个常量定义。服务器接受对端版本 >= MIN_COMPATIBLE_VERSION 的连接。`versions_compatible(my_min, peer_version)` 函数封装此判断。
 
 **追加规则：** 新 Message 变体**必须**追加到枚举末尾。bincode 使用 u32 变体索引序列化枚举，在中间插入会移位已有索引，导致旧版客户端解析失败。`variant_indices_are_stable` 测试锁定关键消息的变体索引。
 
@@ -487,4 +487,5 @@ let restored_frame = Frame::from_bytes(&frame_bytes).unwrap();
 - v24: `ChatStart` 新增 `project_instructions: Option<String>` 字段，携带 CWD 的 CLAUDE.md 预格式化 `<project_instructions>` 块；MIN_COMPATIBLE_VERSION 同步抬升至 24
 - v25: `project_instructions` 字段从 `ChatStart` 移到 `ChatMessage`，使每条消息都按当前 CWD 携带项目指令（而非仅会话开始时一次）；MIN_COMPATIBLE_VERSION 同步抬升至 25
 - v26: 新增通用 `ServerPush { kind, payload }` 消息（守护进程 -> 客户端），`payload` 为 kind 特定的 JSON 字符串，首个 kind 为 `"thread_title_update"`；追加到枚举末尾（变体索引 37），旧客户端因帧反序列化失败优雅跳过
+- v27: 新增 `HostHello` 消息（客户端 headless agent -> 守护进程注册/心跳，变体 38）；枚举末尾追加，MIN_COMPATIBLE_VERSION 保持 25
 
