@@ -29,7 +29,7 @@
 
 ## omnish-protocol
 
-客户端与守护进程之间的二进制通信协议，使用 bincode 序列化，帧以魔术字节 "OS" 验证，当前协议版本 v26，最低兼容版本 v25。
+客户端与守护进程之间的二进制通信协议，使用 bincode 序列化，帧以魔术字节 "OS" 验证，当前协议版本 v27，最低兼容版本 v25。
 
 - **Message 枚举**：定义全部消息类型，涵盖会话生命周期、终端 I/O 转发、事件通知、LLM 请求/响应、命令补全、聊天会话、工具调用转发、认证、配置管理、客户端更新等
 - **会话消息**：SessionStart/SessionEnd/SessionUpdate，携带会话 ID、时间戳、退出码及 Probe 采集的属性
@@ -160,6 +160,7 @@ LLM 后端抽象和实现，支持多种 LLM 提供商，提供统一的补全�
 - **自更新系统**：`/update` 透明自重启（execvp 恢复 PTY/session）、mtime 自动检测、协议级 UpdateCheck 轮询+后台下载+缓存机制
 - **多轮聊天模式**：ChatSession 驱动的多轮对话循环，线程懒创建、双前缀快速恢复、线程绑定与多会话保护、空闲自动关闭、ChatLayout 统一渲染、Ctrl-C 中断、聊天历史持久化、`/thread` 命令族（stats/sandbox/list/rename）、`/model [name]` 直接切换、`/compact` 完整压缩上下文（LLM 摘要，旧 log 保留）与 `/compact mini` 截断大 tool result、随消息发送 CWD 的 CLAUDE.md 项目指令
 - **插件包同步**：与守护进程同步本地 `plugins/` 目录，保留用户本地编辑的文件
+- **Headless agent（`omnish agent`）**：不依赖 PTY/TUI 的后台客户端，`~/.omnish/agent.lock` 单实例，连接守护进程发送 `HostHello` 注册/心跳并周期性同步插件包，日志与 panic 写入 `~/.omnish/logs/agent.log`；子命令 `install/enable/disable/status/uninstall` 管理用户级 service（Linux systemd user unit / macOS LaunchAgent），聊天命令 `/agent enable|disable|status|uninstall` 可在已连接 client 上直接本地安装/启停，不依赖 SSH
 - **Probe 系统**：可插拔数据收集器，静态 Probe 和动态 Probe，平台信息来自客户端上报
 - **主事件循环**：poll I/O 多路复用，stdin/PTY master 监控，DSR 过滤，前缀匹配计时，OSC 133 命令跟踪
 - **Polling 机制**：渐进式间隔（1-30s）后台探测任务，兼作连接心跳，差异更新 SessionUpdate，tmux/screen 窗口标题自动更新
@@ -182,6 +183,7 @@ LLM 后端抽象和实现，支持多种 LLM 提供商，提供统一的补全�
 - **AgentLoopState**：智能体循环状态，含 saved_up_to 增量持久化索引、用量追踪、cancel_flag 守护进程侧取消、per-thread generation token
 - **SessionManager**：会话生命周期管理（注册、结束、驱逐），I/O 数据流写入（stream.bin writer lazy open / 空闲关闭以释放 fd），命令记录存储，补全上下文构建（弹性窗口+KV cache 预热），补全采样，后台 JSONL 写入线程
 - **ClientsHistory**：持久化客户端连接历史，供 deploy 菜单使用
+- **HostRegistry**：headless agent 在线注册表（`HostHello`），按 `(user, 规范化 hostname)` 索引，心跳刷新，连接断开清理
 - **ConversationManager**：多轮聊天线程管理（创建、存储、加载、删除、compact_thread mini 压缩、完整压缩摘要追加与 `_compact` 边界加载），JSONL 文件+内存双写，per-thread project_instructions 缓存，线程元数据（含用量统计、system_reminder 变更检测、sandbox_disabled per-thread 沙箱覆盖、title_override 用户重命名）
 - **自动压缩**：上下文达到后端 `context_window` 的 `auto_compact_percent`（默认 90%）时，在轮前或 agent loop 两次 LLM 调用之间自动完整压缩，用量按上次调用的 token 数加新增消息估算
 - **PluginManager**：元数据驱动的插件系统，从 tool.json 加载工具定义，DaemonTool/ClientTool 双类型分发，tool.override.json 描述覆盖与热重载（inotify/轮询），内嵌资源自动安装；插件目录变更时自动激活/卸载工具

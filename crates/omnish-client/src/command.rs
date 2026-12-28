@@ -51,6 +51,38 @@ struct CommandEntry {
     help: &'static str,
 }
 
+fn agent_usage(_args: &str) -> String {
+    "Manage headless background agent:\n\
+     \x20 /agent enable    - install and start the user service\n\
+     \x20 /agent disable   - stop and disable the user service\n\
+     \x20 /agent status    - show service status\n\
+     \x20 /agent uninstall - stop, disable, and remove the service"
+        .to_string()
+}
+
+fn agent_service_result(result: anyhow::Result<String>) -> String {
+    match result {
+        Ok(msg) => msg,
+        Err(e) => format!("agent command failed: {:#}", e),
+    }
+}
+
+fn agent_enable_command(_args: &str) -> String {
+    agent_service_result(crate::agent_service::enable())
+}
+
+fn agent_disable_command(_args: &str) -> String {
+    agent_service_result(crate::agent_service::disable())
+}
+
+fn agent_status_command(_args: &str) -> String {
+    agent_service_result(crate::agent_service::status())
+}
+
+fn agent_uninstall_command(_args: &str) -> String {
+    agent_service_result(crate::agent_service::uninstall())
+}
+
 fn debug_usage(_args: &str) -> String {
     let subs: Vec<&str> = COMMANDS
         .iter()
@@ -357,6 +389,31 @@ const COMMANDS: &[CommandEntry] = &[
         path: "/tasks",
         kind: CommandKind::Daemon("tasks"),
         help: "List or manage scheduled tasks",
+    },
+    CommandEntry {
+        path: "/agent",
+        kind: CommandKind::Local(agent_usage),
+        help: "Manage headless background agent",
+    },
+    CommandEntry {
+        path: "/agent enable",
+        kind: CommandKind::Local(agent_enable_command),
+        help: "Install and start the user service",
+    },
+    CommandEntry {
+        path: "/agent disable",
+        kind: CommandKind::Local(agent_disable_command),
+        help: "Stop and disable the user service",
+    },
+    CommandEntry {
+        path: "/agent status",
+        kind: CommandKind::Local(agent_status_command),
+        help: "Show background agent service status",
+    },
+    CommandEntry {
+        path: "/agent uninstall",
+        kind: CommandKind::Local(agent_uninstall_command),
+        help: "Stop, disable, and remove the user service",
     },
     // Registered as Daemon but intercepted client-side in main.rs
     // because it needs process state (proxy fd/pid) for exec.

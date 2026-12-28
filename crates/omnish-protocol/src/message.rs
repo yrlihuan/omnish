@@ -5,7 +5,7 @@ use std::collections::HashMap;
 const MAGIC: [u8; 2] = [0x4F, 0x53]; // "OS" for OmniSh
 
 /// Protocol version - increment on any wire format change.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Minimum protocol version this build can interoperate with.
 ///
@@ -164,6 +164,9 @@ pub enum Message {
     /// JSON-encoded string (not serde_json::Value, which bincode cannot
     /// deserialize - it calls deserialize_any). PROTOCOL_VERSION 26.
     ServerPush { kind: String, payload: String },
+    /// Client -> daemon: register a headless background agent for this host.
+    /// Sent on every (re)connect and periodically as a heartbeat. PROTOCOL_VERSION 27.
+    HostHello(HostHello),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -467,6 +470,25 @@ pub struct ChatToolResult {
     pub needs_summarization: bool,
 }
 
+/// Registration/heartbeat sent by a headless background agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostHello {
+    /// Operating-system user the agent runs as.
+    pub user: String,
+    /// Hostname as reported by the client (may include `.local`).
+    pub hostname: String,
+    /// SSH/deploy target recorded in client.toml, if any.
+    pub client_addr: Option<String>,
+    /// std::env::consts::OS (e.g. "linux", "macos").
+    pub platform: String,
+    /// Kernel version string.
+    pub os_version: String,
+    /// omnish version running the agent.
+    pub version: String,
+    /// Reserved capability names for feature negotiation (currently empty).
+    pub capabilities: Vec<String>,
+}
+
 impl Message {
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let payload = bincode::serialize(self)?;
@@ -710,7 +732,7 @@ mod tests {
     /// reminding you to bump PROTOCOL_VERSION if the wire format changed.
     #[test]
     fn message_variant_guard() {
-        const EXPECTED_VARIANT_COUNT: usize = 38;
+        const EXPECTED_VARIANT_COUNT: usize = 39;
 
         let variants: Vec<Message> = vec![
             Message::SessionStart(SessionStart {
@@ -887,6 +909,15 @@ mod tests {
             Message::PluginSyncInfo { checksum: String::new(), available: false, total_size: 0 },
             Message::PluginSyncRequest { hostname: String::new() },
             Message::ServerPush { kind: String::new(), payload: String::new() },
+            Message::HostHello(HostHello {
+                user: String::new(),
+                hostname: String::new(),
+                client_addr: None,
+                platform: String::new(),
+                os_version: String::new(),
+                version: String::new(),
+                capabilities: vec![],
+            }),
         ];
 
         // Exhaustive match - no wildcard. Compiler will error if a variant is missing.
@@ -929,7 +960,8 @@ mod tests {
                 | Message::PluginSyncCheck { .. }
                 | Message::PluginSyncInfo { .. }
                 | Message::PluginSyncRequest { .. }
-                | Message::ServerPush { .. } => {}
+                | Message::ServerPush { .. }
+                | Message::HostHello(_) => {}
             }
         }
 
@@ -972,6 +1004,17 @@ mod tests {
         assert_eq!(variant_index(&Message::PluginSyncInfo { checksum: String::new(), available: false, total_size: 0 }), 35, "PluginSyncInfo index shifted");
         assert_eq!(variant_index(&Message::PluginSyncRequest { hostname: String::new() }), 36, "PluginSyncRequest index shifted");
         assert_eq!(variant_index(&Message::ServerPush { kind: String::new(), payload: String::new() }), 37, "ServerPush index shifted");
+
+        // Headless agent variants - appended at the end (PROTOCOL_VERSION 27).
+        assert_eq!(variant_index(&Message::HostHello(HostHello {
+            user: String::new(),
+            hostname: String::new(),
+            client_addr: None,
+            platform: String::new(),
+            os_version: String::new(),
+            version: String::new(),
+            capabilities: vec![],
+        })), 38, "HostHello index shifted");
     }
 
     /// Regression test: ChatReady with populated history must survive a bincode round-trip.
