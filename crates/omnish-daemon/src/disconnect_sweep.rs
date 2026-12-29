@@ -124,6 +124,7 @@ mod tests {
             llm_backend,
             daemon,
             daemon_config,
+            agent_runtime: None,
         };
 
         let mut config = ConfigMap::default();

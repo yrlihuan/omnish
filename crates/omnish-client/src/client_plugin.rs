@@ -4,6 +4,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Executes client-side tools by spawning short-lived plugin processes.
 pub struct ClientPluginManager {
@@ -75,6 +77,11 @@ impl ClientPluginManager {
         self.sandbox_status
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_plugin_bin(&mut self, path: std::path::PathBuf) {
+        self.plugin_bin = path;
+    }
+
     /// Execute a tool via a short-lived plugin process.
     ///
     /// - `plugin_name`: "builtin" or external plugin directory name
@@ -89,6 +96,62 @@ impl ClientPluginManager {
         input: &serde_json::Value,
         cwd: Option<&str>,
         sandboxed: bool,
+    ) -> PluginOutput {
+        self.execute_tool_inner(plugin_name, tool_name, input, cwd, sandboxed, None, None)
+    }
+
+    /// Like `execute_tool`, but kills the plugin's process group when `cancel`
+    /// becomes true. The watcher runs until the plugin returns, so callers can
+    /// wait for the return value to know the process group has been reaped.
+    #[allow(dead_code)]
+    pub fn execute_tool_cancellable(
+        &self,
+        plugin_name: &str,
+        tool_name: &str,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        sandboxed: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> PluginOutput {
+        self.execute_tool_cancellable_deadline(
+            plugin_name, tool_name, input, cwd, sandboxed, cancel, None,
+        )
+    }
+
+    /// Cancellable execution with an absolute deadline checked again right
+    /// before spawning the plugin process.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_tool_cancellable_deadline(
+        &self,
+        plugin_name: &str,
+        tool_name: &str,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        sandboxed: bool,
+        cancel: Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> PluginOutput {
+        self.execute_tool_inner(
+            plugin_name,
+            tool_name,
+            input,
+            cwd,
+            sandboxed,
+            Some(cancel),
+            deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_tool_inner(
+        &self,
+        plugin_name: &str,
+        tool_name: &str,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        sandboxed: bool,
+        cancel: Option<Arc<AtomicBool>>,
+        deadline: Option<std::time::Instant>,
     ) -> PluginOutput {
         let executable = if plugin_name == "builtin" {
             self.plugin_bin.clone()
@@ -180,6 +243,21 @@ impl ClientPluginManager {
             });
         }
 
+        let cancel_check = cancel.clone();
+        let expired = || {
+            cancel_check
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::SeqCst))
+                || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        };
+        if expired() {
+            return PluginOutput {
+                content: "Tool cancelled or timed out before start".to_string(),
+                is_error: true,
+                needs_summarization: false,
+            };
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return PluginOutput {
@@ -188,6 +266,26 @@ impl ClientPluginManager {
                 needs_summarization: false,
             },
         };
+
+        // setsid() in pre_exec made the plugin a process-group leader, so a
+        // negative pid kills the plugin and all of its children.
+        let pid = child.id() as i32;
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = cancel.map(|cancel| {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        });
 
         // Write request to stdin
         if let Some(mut stdin) = child.stdin.take() {
@@ -234,6 +332,61 @@ impl ClientPluginManager {
         };
 
         let _ = child.wait();
+        done.store(true, Ordering::Relaxed);
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
+        }
+        if cancel_check.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return PluginOutput {
+                content: "Tool cancelled".to_string(),
+                is_error: true,
+                needs_summarization: false,
+            };
+        }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn cancellable_execution_kills_plugin_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let script = dir.path().join("fake-plugin");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 0.2\necho done > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mgr = ClientPluginManager::new(false, "bwrap");
+        mgr.set_plugin_bin(script);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            mgr.execute_tool_cancellable(
+                "builtin",
+                "bash",
+                &serde_json::json!({"command": "x"}),
+                None,
+                false,
+                cancel_for_thread,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        cancel.store(true, Ordering::Relaxed);
+        let output = handle.join().unwrap();
+        assert!(output.is_error);
+        assert_eq!(output.content, "Tool cancelled");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "cancelled plugin kept running");
     }
 }

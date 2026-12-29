@@ -87,6 +87,13 @@ pub struct ThreadMeta {
     /// Round count of the thread when `summary_failed_at` was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_failed_rounds: Option<u32>,
+    /// Thread kind: None/"chat" for interactive chats, "task" for scheduled
+    /// agent task sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Task name for threads with `kind = "task"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_name: Option<String>,
 }
 
 impl ThreadMeta {
@@ -99,6 +106,11 @@ impl ThreadMeta {
     /// True when the thread has been soft-deleted (issue #684).
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()
+    }
+
+    /// True when this is a long-lived scheduled-task session.
+    pub fn is_task(&self) -> bool {
+        self.kind.as_deref() == Some("task")
     }
 
     /// Append a one-shot `<event>` marker for the next user message, preserving
@@ -569,6 +581,25 @@ impl ConversationManager {
         read_meta_at(&self.threads_dir, thread_id)
     }
 
+    /// Find the persistent session thread for a task, creating it on first use.
+    pub fn find_or_create_task_thread(&self, task_name: &str) -> String {
+        let ids: Vec<String> = self.threads.lock().unwrap().keys().cloned().collect();
+        for tid in ids {
+            let meta = self.load_meta(&tid);
+            if !meta.is_deleted()
+                && meta.is_task()
+                && meta.task_name.as_deref() == Some(task_name)
+            {
+                return tid;
+            }
+        }
+        self.create_thread(ThreadMeta {
+            kind: Some("task".to_string()),
+            task_name: Some(task_name.to_string()),
+            ..Default::default()
+        })
+    }
+
     /// Get the most recent thread by file modification time, or None.
     pub fn get_latest_thread(&self) -> Option<String> {
         let mut entries: Vec<_> = std::fs::read_dir(&self.threads_dir)
@@ -583,7 +614,8 @@ impl ConversationManager {
         // skip soft-deleted threads explicitly (issue #684).
         entries.into_iter().find_map(|e| {
             let tid = e.path().file_stem()?.to_string_lossy().to_string();
-            if read_meta_at(&self.threads_dir, &tid).is_deleted() {
+            let meta = read_meta_at(&self.threads_dir, &tid);
+            if meta.is_deleted() || meta.is_task() {
                 return None;
             }
             Some(tid)
@@ -602,6 +634,9 @@ impl ConversationManager {
         let mut conversations: Vec<_> = threads
             .iter()
             .filter_map(|(thread_id, msgs)| {
+                if self.load_meta(thread_id).is_task() {
+                    return None;
+                }
                 let path = self.threads_dir.join(format!("{}.jsonl", thread_id));
                 let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
                 let exchange_count = msgs.iter()
@@ -619,9 +654,14 @@ impl ConversationManager {
         conversations
     }
 
-    /// List all thread IDs.
+    /// List all thread IDs (excluding task sessions).
     pub fn list_thread_ids(&self) -> Vec<String> {
-        self.threads.lock().unwrap().keys().cloned().collect()
+        let threads = self.threads.lock().unwrap();
+        threads
+            .keys()
+            .filter(|tid| !self.load_meta(tid).is_task())
+            .cloned()
+            .collect()
     }
 
     /// Count conversation rounds (user inputs) in a thread.
@@ -1163,6 +1203,27 @@ mod tests {
 
     fn user_msg(text: &str) -> serde_json::Value {
         serde_json::json!({"role": "user", "content": text})
+    }
+
+    #[test]
+    fn task_threads_are_reused_and_hidden_from_chat_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ConversationManager::new(dir.path().to_path_buf());
+        let chat = mgr.create_thread(ThreadMeta::default());
+        mgr.append_messages(&chat, &[user_msg("hello")]);
+
+        let task1 = mgr.find_or_create_task_thread("host_health");
+        let task2 = mgr.find_or_create_task_thread("host_health");
+        assert_eq!(task1, task2);
+        let meta = mgr.load_meta(&task1);
+        assert!(meta.is_task());
+        assert_eq!(meta.task_name.as_deref(), Some("host_health"));
+
+        let listed = mgr.list_conversations();
+        assert!(listed.iter().all(|(id, ..)| id != &task1));
+        assert!(listed.iter().any(|(id, ..)| id == &chat));
+        assert_eq!(mgr.get_latest_thread(), Some(chat.clone()));
+        assert_eq!(mgr.list_thread_ids(), vec![chat]);
     }
 
     fn assistant_msg(text: &str) -> serde_json::Value {

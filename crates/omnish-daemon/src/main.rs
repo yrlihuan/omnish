@@ -237,6 +237,16 @@ async fn async_main() -> Result<i32> {
     // reaches the bundler through TaskContext.daemon.
     let push_registry: omnish_transport::rpc_server::PushRegistry =
         Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let host_registry = omnish_daemon::host_registry::new_host_registry();
+    let pending_agent_tool_calls: omnish_daemon::agent_task::PendingAgentToolCalls =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let agent_runtime = Arc::new(omnish_daemon::agent_task::AgentTaskRuntime {
+        host_registry: Arc::clone(&host_registry),
+        tool_registry: Arc::clone(&tool_registry),
+        plugin_mgr: Arc::clone(&plugin_mgr),
+        pending_tool_calls: Arc::clone(&pending_agent_tool_calls),
+        running_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+    });
 
     let daemon_ctx = Arc::new(omnish_daemon::task_mgr::DaemonContext {
         omnish_dir: omnish_dir.clone(),
@@ -365,14 +375,24 @@ async fn async_main() -> Result<i32> {
         llm_backend: llm_backend.clone(),
         daemon: Arc::clone(&daemon_ctx),
         daemon_config: Arc::clone(&daemon_config_arc),
+        agent_runtime: Some(agent_runtime),
     };
 
     let mut task_mgr = omnish_daemon::task_mgr::TaskManager::new().await?;
     let all_tasks = omnish_daemon::task_mgr::create_all_tasks(&config.tasks);
     for task in &all_tasks {
-        if task.enabled() {
-            let job = task.create_job(&task_ctx)?;
-            task_mgr.register(task.name(), task.schedule(), job).await?;
+        if !task.enabled() {
+            continue;
+        }
+        let job = match task.create_job(&task_ctx) {
+            Ok(job) => job,
+            Err(e) => {
+                tracing::warn!("failed to create job for task '{}': {:#}", task.name(), e);
+                continue;
+            }
+        };
+        if let Err(e) = task_mgr.register(task.name(), task.schedule(), job).await {
+            tracing::warn!("failed to register task '{}': {:#}", task.name(), e);
         }
     }
     task_mgr.start().await?;
@@ -405,7 +425,7 @@ async fn async_main() -> Result<i32> {
         let _ = formatter_mgr.register_external(&name, path).await;
     }
     let formatter_mgr = Arc::new(formatter_mgr);
-    let server = DaemonServer::new(session_mgr, llm_backend, task_mgr, conv_mgr, plugin_mgr.clone(), tool_registry.clone(), server_opts, formatter_mgr, Arc::clone(&update_cache), Arc::clone(&plugin_bundler), push_registry);
+    let server = DaemonServer::new(session_mgr, llm_backend, task_mgr, conv_mgr, plugin_mgr.clone(), tool_registry.clone(), server_opts, formatter_mgr, Arc::clone(&update_cache), Arc::clone(&plugin_bundler), push_registry, host_registry, pending_agent_tool_calls);
 
     // Push client-relevant config changes to all connected clients via push_registry.
     // Only watches [client] section; sandbox settings are now client-local.

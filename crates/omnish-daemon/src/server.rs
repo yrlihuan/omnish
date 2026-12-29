@@ -1,6 +1,6 @@
 use anyhow::Result;
 use omnish_daemon::conversation_mgr::{host_change_event, ConversationManager, ThreadMeta};
-use omnish_daemon::host_registry::{new_host_registry, HostRegistry};
+use omnish_daemon::host_registry::HostRegistry;
 use omnish_daemon::plugin::{PluginManager, PluginType};
 use omnish_daemon::session_mgr::SessionManager;
 use omnish_daemon::task_mgr::TaskManager;
@@ -372,6 +372,7 @@ struct HandlerCtx {
     io_bytes: Arc<AtomicU64>,
     push_registry: PushRegistry,
     host_registry: HostRegistry,
+    pending_agent_tool_calls: omnish_daemon::agent_task::PendingAgentToolCalls,
 }
 
 impl HandlerCtx {
@@ -402,6 +403,7 @@ pub struct DaemonServer {
     pub push_registry: PushRegistry,
     /// Online headless client agents, keyed by (user, normalized hostname).
     pub host_registry: HostRegistry,
+    pending_agent_tool_calls: omnish_daemon::agent_task::PendingAgentToolCalls,
 }
 
 /// Shallow-merge params into a JSON object. Source keys overwrite target keys.
@@ -660,6 +662,8 @@ impl DaemonServer {
         update_cache: Arc<omnish_daemon::update_cache::UpdateCache>,
         plugin_bundler: Arc<omnish_daemon::plugin_bundle::PluginBundler>,
         push_registry: PushRegistry,
+        host_registry: HostRegistry,
+        pending_agent_tool_calls: omnish_daemon::agent_task::PendingAgentToolCalls,
     ) -> Self {
         Self {
             session_mgr,
@@ -677,7 +681,8 @@ impl DaemonServer {
             update_cache,
             plugin_bundler,
             push_registry,
-            host_registry: new_host_registry(),
+            host_registry,
+            pending_agent_tool_calls,
         }
     }
 
@@ -806,6 +811,7 @@ impl DaemonServer {
             io_bytes,
             push_registry: self.push_registry.clone(),
             host_registry: self.host_registry.clone(),
+            pending_agent_tool_calls: self.pending_agent_tool_calls.clone(),
         });
 
         // Mark sessions whose transport connection just dropped as pending
@@ -815,9 +821,11 @@ impl DaemonServer {
         let on_disconnect: omnish_transport::rpc_server::OnDisconnect = {
             let mgr = self.session_mgr.clone();
             let hosts = self.host_registry.clone();
+            let pending_calls = self.pending_agent_tool_calls.clone();
             Arc::new(move |conn_id: u64| {
                 let mgr = mgr.clone();
                 let hosts = hosts.clone();
+                let pending_calls = pending_calls.clone();
                 Box::pin(async move {
                     let _ = mgr.mark_conn_disconnected(conn_id).await;
                     for agent in hosts.lock().await.remove_conn(conn_id) {
@@ -826,6 +834,12 @@ impl DaemonServer {
                             agent.user, agent.hostname, conn_id
                         );
                     }
+                    // Dropping these senders wakes waiting task tool calls
+                    // with an immediate channel-closed error.
+                    pending_calls
+                        .lock()
+                        .await
+                        .retain(|_, pending| pending.conn_id != conn_id);
                 })
             })
         };
@@ -1155,6 +1169,35 @@ async fn handle_message(
                 );
             } else {
                 tracing::warn!("HostHello outside a connection context; ignoring");
+            }
+            let _ = tx.send(Message::Ack).await;
+        }
+        Message::AgentToolResult(result) => {
+            let conn_id = omnish_transport::rpc_server::CONN_ID
+                .try_with(|id| *id)
+                .ok();
+            let request_id = result.request_id.clone();
+            let mut pending = ctx.pending_agent_tool_calls.lock().await;
+            match (conn_id, pending.get(&request_id)) {
+                (Some(cid), Some(entry)) if entry.conn_id == cid => {
+                    if let Some(entry) = pending.remove(&request_id) {
+                        let _ = entry.sender.send(result);
+                    }
+                }
+                (Some(cid), Some(entry)) => {
+                    tracing::warn!(
+                        "AgentToolResult from conn#{} for request_id={} owned by conn#{}; ignoring",
+                        cid,
+                        request_id,
+                        entry.conn_id
+                    );
+                }
+                (_, None) => {
+                    tracing::debug!("AgentToolResult for unknown request_id={}", request_id);
+                }
+                (None, Some(_)) => {
+                    tracing::warn!("AgentToolResult outside a connection context; ignoring");
+                }
             }
             let _ = tx.send(Message::Ack).await;
         }
