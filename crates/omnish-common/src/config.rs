@@ -134,6 +134,27 @@ fn default_socket_path() -> String {
         .to_string()
 }
 
+/// Safe, reversible directory segment for a task workspace under
+/// `~/.omnish/tasks/`. Bytes outside `[A-Za-z0-9_-]` are percent-encoded so
+/// distinct task names (including non-ASCII ones) never collide.
+pub fn task_workspace_name(task_name: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(task_name.len());
+    for byte in task_name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{:02X}", byte);
+        }
+    }
+    if out.is_empty() { "task".to_string() } else { out }
+}
+
+/// Per-task workspace directory on a client host: `~/.omnish/tasks/<task_name>`.
+pub fn task_workspace_dir(task_name: &str) -> PathBuf {
+    omnish_dir().join("tasks").join(task_workspace_name(task_name))
+}
+
 // ---------------------------------------------------------------------------
 // Client config
 // ---------------------------------------------------------------------------
@@ -275,6 +296,16 @@ impl ConfigMap {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from)
+    }
+
+    pub fn get_string_array(&self, key: &str) -> Vec<String> {
+        match self.values.get(key).or_else(|| self.defaults.get(key)) {
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn contains_key(&self, key: &str) -> bool {

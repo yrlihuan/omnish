@@ -13,6 +13,7 @@ pub fn strip_thinking_block(text: &str) -> String {
     text.to_string()
 }
 
+pub mod agent_task;
 pub mod auto_update;
 pub mod update_cache;
 pub mod clients_history;

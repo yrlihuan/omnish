@@ -27,12 +27,14 @@ pub struct TaskContext {
     pub llm_backend: SharedLlmBackend,
     pub daemon: Arc<DaemonContext>,
     pub daemon_config: Arc<std::sync::RwLock<omnish_common::config::DaemonConfig>>,
+    /// Runtime used by user-defined agent tasks (scheduled LLM sessions).
+    pub agent_runtime: Option<Arc<crate::agent_task::AgentTaskRuntime>>,
 }
 
 /// Trait for self-describing, config-driven scheduled tasks.
 pub trait ScheduledTask: Send + Sync {
     /// Human-readable task name (used as key in TaskManager).
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     /// Cron expression for the schedule.
     fn schedule(&self) -> &str;
     /// Whether the task is enabled (from config).
@@ -64,6 +66,9 @@ impl TaskManager {
     }
 
     pub async fn register(&mut self, name: &str, cron: &str, job: Job) -> Result<()> {
+        if self.tasks.contains_key(name) {
+            anyhow::bail!("task '{}' is already registered", name);
+        }
         let uuid = self.scheduler.add(job).await?;
         self.tasks.insert(name.to_string(), TaskEntry {
             uuid,
@@ -142,10 +147,12 @@ impl TaskManager {
             }
             match task.create_job(ctx) {
                 Ok(job) => {
-                    self.register(task.name(), task.schedule(), job).await?;
+                    if let Err(e) = self.register(task.name(), task.schedule(), job).await {
+                        tracing::warn!("failed to register task '{}': {:#}", task.name(), e);
+                    }
                 }
                 Err(e) => {
-                    tracing::warn!("failed to create job for '{}': {}", task.name(), e);
+                    tracing::warn!("failed to create job for '{}': {:#}", task.name(), e);
                 }
             }
         }
@@ -169,7 +176,7 @@ pub fn normalize_cron(expr: &str) -> String {
 
 pub fn create_all_tasks(config: &omnish_common::config::TasksConfig) -> Vec<Box<dyn ScheduledTask>> {
     let empty = omnish_common::config::ConfigMap::default();
-    vec![
+    let mut tasks: Vec<Box<dyn ScheduledTask>> = vec![
         Box::new(crate::house_keeping::HouseKeepingTask::new(config.get("house_keeping").unwrap_or(&empty).clone())),
         Box::new(crate::hourly_summary::HourlySummaryTask::new(config.get("hourly_summary").unwrap_or(&empty).clone())),
         Box::new(crate::daily_notes::DailyNotesTask::new(config.get("daily_notes").unwrap_or(&empty).clone())),
@@ -178,7 +185,27 @@ pub fn create_all_tasks(config: &omnish_common::config::TasksConfig) -> Vec<Box<
         Box::new(crate::plugin_bundle_task::PluginBundleTask::new(config.get("plugin_bundle").unwrap_or(&empty).clone())),
         Box::new(crate::writer_idle::WriterIdleTask::new(config.get("writer_idle").unwrap_or(&empty).clone())),
         Box::new(crate::disconnect_sweep::DisconnectSweepTask::new(config.get("disconnect_sweep").unwrap_or(&empty).clone())),
-    ]
+    ];
+    // User-defined agent tasks: [tasks.<name>] with kind = "agent".
+    // Built-in task names always win; a colliding kind="agent" entry is
+    // ignored instead of registering two jobs with the same name.
+    let mut extra: Vec<(String, omnish_common::config::ConfigMap)> = config
+        .iter()
+        .filter(|(_, cfg)| cfg.get_string("kind", "") == "agent")
+        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, cfg) in extra {
+        if tasks.iter().any(|task| task.name() == name) {
+            tracing::warn!(
+                "ignoring agent task '{}': name collides with a built-in task",
+                name
+            );
+            continue;
+        }
+        tasks.push(Box::new(crate::agent_task::AgentTask::new(&name, cfg)));
+    }
+    tasks
 }
 
 /// Inject task defaults into a TasksConfig so serialization includes them.
@@ -210,5 +237,61 @@ mod tests {
     fn test_normalize_cron_adds_seconds() {
         assert_eq!(normalize_cron("0 */4 * * *"), "0 0 */4 * * *");
         assert_eq!(normalize_cron("0 0 */4 * * *"), "0 0 */4 * * *");
+    }
+
+    #[test]
+    fn test_create_all_tasks_includes_agent_kind_tasks() {
+        let mut tasks = omnish_common::config::TasksConfig::new();
+        let cfg: omnish_common::config::ConfigMap = serde_json::from_value(serde_json::json!({
+            "kind": "agent",
+            "enabled": true,
+            "schedule": "0 * * * *",
+            "targets": ["host-a"],
+            "prompt": "collect status"
+        }))
+        .unwrap();
+        tasks.insert("host_health".to_string(), cfg);
+        let all = create_all_tasks(&tasks);
+        let task = all
+            .iter()
+            .find(|t| t.name() == "host_health")
+            .expect("agent task registered");
+        assert_eq!(task.schedule(), "0 0 * * * *");
+        assert!(task.enabled());
+    }
+
+    #[test]
+    fn test_agent_task_name_collision_with_builtin_is_ignored() {
+        let mut tasks = omnish_common::config::TasksConfig::new();
+        let cfg: omnish_common::config::ConfigMap = serde_json::from_value(serde_json::json!({
+            "kind": "agent",
+            "enabled": true,
+            "schedule": "0 * * * *",
+            "targets": ["host-a"],
+            "prompt": "collect status"
+        }))
+        .unwrap();
+        tasks.insert("house_keeping".to_string(), cfg);
+        let all = create_all_tasks(&tasks);
+        assert_eq!(
+            all.iter().filter(|t| t.name() == "house_keeping").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_register_rejects_duplicate_task_name() {
+        let mut mgr = TaskManager::new().await.unwrap();
+        let job1 = Job::new_async("0 0 * * * *", |_uuid, _lock| {
+            Box::pin(async {})
+        })
+        .unwrap();
+        let job2 = Job::new_async("0 0 * * * *", |_uuid, _lock| {
+            Box::pin(async {})
+        })
+        .unwrap();
+        mgr.register("dup", "0 0 * * * *", job1).await.unwrap();
+        assert!(mgr.register("dup", "0 0 * * * *", job2).await.is_err());
+        assert_eq!(mgr.tasks.len(), 1);
     }
 }

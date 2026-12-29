@@ -5,7 +5,7 @@ use std::collections::HashMap;
 const MAGIC: [u8; 2] = [0x4F, 0x53]; // "OS" for OmniSh
 
 /// Protocol version - increment on any wire format change.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Minimum protocol version this build can interoperate with.
 ///
@@ -167,6 +167,12 @@ pub enum Message {
     /// Client -> daemon: register a headless background agent for this host.
     /// Sent on every (re)connect and periodically as a heartbeat. PROTOCOL_VERSION 27.
     HostHello(HostHello),
+    /// Daemon -> client agent: execute a tool for a scheduled task session.
+    AgentToolCall(AgentToolCall),
+    /// Client agent -> daemon: result of a task tool call.
+    AgentToolResult(AgentToolResult),
+    /// Daemon -> client agent: cancel an in-flight task tool call.
+    AgentToolCancel(AgentToolCancel),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -485,8 +491,46 @@ pub struct HostHello {
     pub os_version: String,
     /// omnish version running the agent.
     pub version: String,
-    /// Reserved capability names for feature negotiation (currently empty).
+    /// Capability names advertised by the agent (e.g. "agent_tool").
     pub capabilities: Vec<String>,
+}
+
+/// Daemon -> client agent request to execute a tool for a scheduled task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolCall {
+    /// Daemon-generated unique request id for this dispatch.
+    pub request_id: String,
+    pub call_id: String,
+    pub thread_id: String,
+    pub run_id: String,
+    pub task_name: String,
+    /// Target selector from the task's configured hosts (e.g. "user@host").
+    pub host: String,
+    pub plugin_name: String,
+    pub tool_name: String,
+    /// Tool input as a JSON string (the injected `host` field is removed).
+    pub input: String,
+    pub sandboxed: bool,
+    /// Timeout hint in milliseconds; 0 means agent default.
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolResult {
+    pub request_id: String,
+    pub call_id: String,
+    pub thread_id: String,
+    pub content: String,
+    pub is_error: bool,
+    #[serde(default)]
+    pub needs_summarization: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolCancel {
+    pub request_id: String,
+    pub thread_id: String,
+    pub call_id: String,
 }
 
 impl Message {
@@ -732,7 +776,7 @@ mod tests {
     /// reminding you to bump PROTOCOL_VERSION if the wire format changed.
     #[test]
     fn message_variant_guard() {
-        const EXPECTED_VARIANT_COUNT: usize = 39;
+        const EXPECTED_VARIANT_COUNT: usize = 42;
 
         let variants: Vec<Message> = vec![
             Message::SessionStart(SessionStart {
@@ -918,6 +962,32 @@ mod tests {
                 version: String::new(),
                 capabilities: vec![],
             }),
+            Message::AgentToolCall(AgentToolCall {
+                request_id: String::new(),
+                call_id: String::new(),
+                thread_id: String::new(),
+                run_id: String::new(),
+                task_name: String::new(),
+                host: String::new(),
+                plugin_name: String::new(),
+                tool_name: String::new(),
+                input: String::new(),
+                sandboxed: false,
+                timeout_ms: 0,
+            }),
+            Message::AgentToolResult(AgentToolResult {
+                request_id: String::new(),
+                call_id: String::new(),
+                thread_id: String::new(),
+                content: String::new(),
+                is_error: false,
+                needs_summarization: false,
+            }),
+            Message::AgentToolCancel(AgentToolCancel {
+                request_id: String::new(),
+                thread_id: String::new(),
+                call_id: String::new(),
+            }),
         ];
 
         // Exhaustive match - no wildcard. Compiler will error if a variant is missing.
@@ -961,7 +1031,10 @@ mod tests {
                 | Message::PluginSyncInfo { .. }
                 | Message::PluginSyncRequest { .. }
                 | Message::ServerPush { .. }
-                | Message::HostHello(_) => {}
+                | Message::HostHello(_)
+                | Message::AgentToolCall(_)
+                | Message::AgentToolResult(_)
+                | Message::AgentToolCancel(_) => {}
             }
         }
 
@@ -1015,6 +1088,34 @@ mod tests {
             version: String::new(),
             capabilities: vec![],
         })), 38, "HostHello index shifted");
+
+        // Task agent tool protocol - appended at the end (PROTOCOL_VERSION 28).
+        assert_eq!(variant_index(&Message::AgentToolCall(AgentToolCall {
+            request_id: String::new(),
+            call_id: String::new(),
+            thread_id: String::new(),
+            run_id: String::new(),
+            task_name: String::new(),
+            host: String::new(),
+            plugin_name: String::new(),
+            tool_name: String::new(),
+            input: String::new(),
+            sandboxed: false,
+            timeout_ms: 0,
+        })), 39, "AgentToolCall index shifted");
+        assert_eq!(variant_index(&Message::AgentToolResult(AgentToolResult {
+            request_id: String::new(),
+            call_id: String::new(),
+            thread_id: String::new(),
+            content: String::new(),
+            is_error: false,
+            needs_summarization: false,
+        })), 40, "AgentToolResult index shifted");
+        assert_eq!(variant_index(&Message::AgentToolCancel(AgentToolCancel {
+            request_id: String::new(),
+            thread_id: String::new(),
+            call_id: String::new(),
+        })), 41, "AgentToolCancel index shifted");
     }
 
     /// Regression test: ChatReady with populated history must survive a bincode round-trip.
