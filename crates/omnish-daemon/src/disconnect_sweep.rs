@@ -46,6 +46,15 @@ impl ScheduledTask for DisconnectSweepTask {
         self.config.get_bool("enabled", true)
     }
 
+    fn config_fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.schedule,
+            self.enabled(),
+            crate::task_mgr::config_fingerprint(&self.config)
+        )
+    }
+
     fn defaults() -> std::collections::HashMap<String, serde_json::Value> {
         // Returned for trait completeness; not injected into daemon.toml
         // (see task_mgr::inject_task_defaults). The actual fallbacks used

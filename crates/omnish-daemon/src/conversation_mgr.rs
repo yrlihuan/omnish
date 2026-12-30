@@ -581,8 +581,8 @@ impl ConversationManager {
         read_meta_at(&self.threads_dir, thread_id)
     }
 
-    /// Find the persistent session thread for a task, creating it on first use.
-    pub fn find_or_create_task_thread(&self, task_name: &str) -> String {
+    /// Find the persistent session thread for a task, if it exists.
+    pub fn find_task_thread(&self, task_name: &str) -> Option<String> {
         let ids: Vec<String> = self.threads.lock().unwrap().keys().cloned().collect();
         for tid in ids {
             let meta = self.load_meta(&tid);
@@ -590,8 +590,16 @@ impl ConversationManager {
                 && meta.is_task()
                 && meta.task_name.as_deref() == Some(task_name)
             {
-                return tid;
+                return Some(tid);
             }
+        }
+        None
+    }
+
+    /// Find the persistent session thread for a task, creating it on first use.
+    pub fn find_or_create_task_thread(&self, task_name: &str) -> String {
+        if let Some(tid) = self.find_task_thread(task_name) {
+            return tid;
         }
         self.create_thread(ThreadMeta {
             kind: Some("task".to_string()),
