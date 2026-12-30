@@ -1186,6 +1186,12 @@ async fn execute_task_tool(
     if cancel.is_cancelled() {
         return ("Task cancelled".to_string(), true);
     }
+    if tc.name == crate::command_tool::TOOL_NAME {
+        return (
+            "Error: omnish_command is only available in interactive chat".to_string(),
+            true,
+        );
+    }
     let plugin_type = runtime.tool_registry.plugin_type(&tc.name);
     match plugin_type {
         Some(PluginType::ClientTool) => {
@@ -1686,6 +1692,16 @@ mod tests {
             capabilities: vec!["agent_tool".to_string()],
             last_seen_ms: 0,
         }
+    }
+
+    #[test]
+    fn build_task_tools_excludes_omnish_command() {
+        let registry = ToolRegistry::new();
+        crate::command_tool::register(&registry);
+        let tools = build_task_tools(&registry, &[]);
+        assert!(tools
+            .iter()
+            .all(|tool| tool.name != crate::command_tool::TOOL_NAME));
     }
 
     #[test]
