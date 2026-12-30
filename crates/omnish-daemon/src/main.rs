@@ -192,6 +192,7 @@ async fn async_main() -> Result<i32> {
     let tool_registry = Arc::new(omnish_daemon::tool_registry::ToolRegistry::new());
     plugin_mgr.register_all(&tool_registry);
     omnish_daemon::tools::command_query::CommandQueryTool::register(&tool_registry);
+    omnish_daemon::command_tool::register(&tool_registry);
 
     // Shared file watcher for config and plugin hot-reload
     let file_watcher = Arc::new(file_watcher::FileWatcher::new());

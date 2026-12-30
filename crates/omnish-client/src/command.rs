@@ -19,18 +19,7 @@ pub enum ChatAction {
     },
 }
 
-/// Limit applied to command output (head or tail).
-#[derive(Clone, Debug)]
-pub struct OutputLimit {
-    pub kind: OutputLimitKind,
-    pub count: usize,
-}
-
-#[derive(Clone, Debug)]
-pub enum OutputLimitKind {
-    Head,
-    Tail,
-}
+pub use omnish_common::command::{apply_limit, parse_limit, parse_redirect, OutputLimit};
 
 // ---------------------------------------------------------------------------
 // Command registry
@@ -313,6 +302,11 @@ const COMMANDS: &[CommandEntry] = &[
         help: "Show debug subcommands",
     },
     CommandEntry {
+        path: "/debug help",
+        kind: CommandKind::Daemon("debug_help"),
+        help: "Show detailed debug command help",
+    },
+    CommandEntry {
         path: "/debug events",
         kind: CommandKind::Local(events_command),
         help: "Show recent client events",
@@ -504,115 +498,6 @@ pub fn completable_commands() -> Vec<String> {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-fn find_operator_outside_quotes(input: &str, op: &str, last: bool) -> Option<usize> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut found = None;
-    let mut i = 0;
-    while i < input.len() {
-        let c = input[i..].chars().next()?;
-        let len = c.len_utf8();
-        if escaped {
-            escaped = false;
-            i += len;
-            continue;
-        }
-        match c {
-            '\\' if !in_single => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            _ if !in_single && !in_double => {
-                if input[i..].starts_with(op) {
-                    found = Some(i);
-                    if !last {
-                        return found;
-                    }
-                    i += op.len();
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    found
-}
-
-/// Parse redirect suffix: "some text > /path/to/file" -> ("some text", Some("/path/to/file"))
-fn parse_redirect(input: &str) -> (&str, Option<&str>) {
-    if let Some(pos) = find_operator_outside_quotes(input, " > ", true) {
-        let path = input[pos + 3..].trim();
-        if !path.is_empty() {
-            return (&input[..pos], Some(path));
-        }
-    }
-    (input, None)
-}
-
-/// Parse head/tail limit suffix: "cmd | head -n 10" -> ("cmd", Some(Head, 10))
-/// Supports: | head -n N, | head -nN, | head N, | tail -n N, | tail -nN, | tail N
-fn parse_limit(input: &str) -> (&str, Option<OutputLimit>) {
-    if let Some(pos) = find_operator_outside_quotes(input, " | ", false) {
-        let suffix = &input[pos + 3..];
-        let base = input[..pos].trim_end();
-
-        let parts: Vec<&str> = suffix.split_whitespace().collect();
-        if parts.is_empty() {
-            return (input, None);
-        }
-
-        // Helper to parse count from -nN or -n N or just N
-        let parse_count = |s: &str| -> Option<usize> {
-            if let Some(n) = s.strip_prefix("-n") {
-                if n.is_empty() {
-                    // -n without number: will get next part if available
-                    None
-                } else {
-                    n.parse().ok()
-                }
-            } else {
-                s.parse().ok()
-            }
-        };
-
-        let (kind, count) = match parts[0] {
-            "head" => {
-                let n = if parts.len() >= 2 {
-                    if parts[1] == "-n" {
-                        // | head -n N
-                        parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(10)
-                    } else {
-                        // | head -nN or | head N
-                        parse_count(parts[1]).unwrap_or(10)
-                    }
-                } else {
-                    10
-                };
-                (OutputLimitKind::Head, n)
-            }
-            "tail" => {
-                let n = if parts.len() >= 2 {
-                    if parts[1] == "-n" {
-                        // | tail -n N
-                        parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(10)
-                    } else {
-                        // | tail -nN or | tail N
-                        parse_count(parts[1]).unwrap_or(10)
-                    }
-                } else {
-                    10
-                };
-                (OutputLimitKind::Tail, n)
-            }
-            _ => return (input, None),
-        };
-
-        return (base, Some(OutputLimit { kind, count }));
-    }
-    (input, None)
-}
-
 /// Public wrapper for parse_redirect (used by main.rs for /context with redirect).
 pub fn parse_redirect_pub(input: &str) -> (&str, Option<&str>) {
     parse_redirect(input)
@@ -621,19 +506,6 @@ pub fn parse_redirect_pub(input: &str) -> (&str, Option<&str>) {
 /// Public wrapper for parse_limit (used by main.rs for /context with pipes).
 pub fn parse_limit_pub(input: &str) -> (&str, Option<OutputLimit>) {
     parse_limit(input)
-}
-
-/// Apply output limit to text (head or tail).
-pub fn apply_limit(text: &str, limit: &OutputLimit) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let count = limit.count.min(lines.len());
-
-    let selected = match limit.kind {
-        OutputLimitKind::Head => &lines[..count],
-        OutputLimitKind::Tail => &lines[lines.len() - count..],
-    };
-
-    selected.join("\n")
 }
 
 /// Dispatch a chat message. Returns ChatAction describing what to do.

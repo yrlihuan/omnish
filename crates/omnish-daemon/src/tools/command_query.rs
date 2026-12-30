@@ -172,50 +172,49 @@ impl CommandQueryTool {
         )
     }
 
-    fn get_output(&self, seq: usize) -> String {
+    fn get_output(&self, seq: usize) -> Result<String, String> {
         let commands = &self.commands;
         if seq == 0 || seq > commands.len() {
-            return format!("Error: seq {} out of range (1-{})", seq, commands.len());
+            return Err(format!("seq {} out of range (1-{})", seq, commands.len()));
         }
         let cmd = &commands[seq - 1];
         if cmd.stream_length == 0 {
-            return "(no output recorded)".to_string();
+            return Ok("(no output recorded)".to_string());
         }
-        match self.stream_reader.read_command_output(cmd.stream_offset, cmd.stream_length) {
-            Ok(entries) => {
-                let mut raw = Vec::new();
-                for entry in &entries {
-                    if entry.direction == 1 { // Output direction
-                        raw.extend_from_slice(&entry.data);
-                    }
-                }
-                let text = omnish_context::strip_ansi(&raw);
-                // Skip first line (echoed command)
-                let text = match text.find('\n') {
-                    Some(pos) => text[pos + 1..].trim_start().to_string(),
-                    None => text,
-                };
-                // Truncate by lines and bytes
-                let mut result = String::new();
-                for (line_count, line) in text.lines().enumerate() {
-                    if line_count >= MAX_OUTPUT_LINES || result.len() + line.len() > MAX_OUTPUT_BYTES {
-                        result.push_str(&format!("\n... (truncated, {} total lines)", text.lines().count()));
-                        break;
-                    }
-                    if line_count > 0 { result.push('\n'); }
-                    result.push_str(line);
-                }
-                result
+        let entries = self
+            .stream_reader
+            .read_command_output(cmd.stream_offset, cmd.stream_length)
+            .map_err(|e| format!("reading command output: {}", e))?;
+        let mut raw = Vec::new();
+        for entry in &entries {
+            if entry.direction == 1 { // Output direction
+                raw.extend_from_slice(&entry.data);
             }
-            Err(e) => format!("Error reading output: {}", e),
         }
+        let text = omnish_context::strip_ansi(&raw);
+        // Skip first line (echoed command)
+        let text = match text.find('\n') {
+            Some(pos) => text[pos + 1..].trim_start().to_string(),
+            None => text,
+        };
+        // Truncate by lines and bytes
+        let mut result = String::new();
+        for (line_count, line) in text.lines().enumerate() {
+            if line_count >= MAX_OUTPUT_LINES || result.len() + line.len() > MAX_OUTPUT_BYTES {
+                result.push_str(&format!("\n... (truncated, {} total lines)", text.lines().count()));
+                break;
+            }
+            if line_count > 0 { result.push('\n'); }
+            result.push_str(line);
+        }
+        Ok(result)
     }
 
     /// Full detail view of a single command for `/debug command <seq>`.
-    pub fn get_command_detail(&self, seq: usize) -> String {
+    pub fn get_command_detail(&self, seq: usize) -> Result<String, String> {
         let commands = &self.commands;
         if seq == 0 || seq > commands.len() {
-            return format!("Error: seq {} out of range (1-{})", seq, commands.len());
+            return Err(format!("seq {} out of range (1-{})", seq, commands.len()));
         }
         let cmd = &commands[seq - 1];
         let now_ms = std::time::SystemTime::now()
@@ -238,8 +237,8 @@ impl CommandQueryTool {
         lines.push(format!("  id:     {}", cmd.command_id));
         lines.push(String::new());
         lines.push("--- output ---".to_string());
-        lines.push(self.get_output(seq));
-        lines.join("\n")
+        lines.push(self.get_output(seq)?);
+        Ok(lines.join("\n"))
     }
 
     pub fn execute(&self, tool_name: &str, input: &serde_json::Value) -> ToolResult {
@@ -282,8 +281,14 @@ impl CommandQueryTool {
                         };
                     }
                 }
-                let content = self.get_output(seq);
-                ToolResult { tool_use_id, content, is_error: false }
+                match self.get_output(seq) {
+                    Ok(content) => ToolResult { tool_use_id, content, is_error: false },
+                    Err(e) => ToolResult {
+                        tool_use_id,
+                        content: format!("Error: {}", e),
+                        is_error: true,
+                    },
+                }
             }
             _ => ToolResult {
                 tool_use_id,
@@ -706,5 +711,36 @@ mod tests {
         let out = tool.list_history(10, Some(""));
         assert!(out.contains("ls"));
         assert!(out.contains("pwd"));
+    }
+
+    struct FailingReader;
+    impl StreamReader for FailingReader {
+        fn read_command_output(&self, _offset: u64, _length: u64) -> anyhow::Result<Vec<StreamEntry>> {
+            anyhow::bail!("stream file missing or truncated")
+        }
+    }
+
+    #[test]
+    fn test_command_detail_output_read_error_is_error() {
+        let mut cmd = make_cmd("echo hi", None, Some(0));
+        cmd.stream_length = 10;
+        let tool = CommandQueryTool::new(vec![cmd], Arc::new(FailingReader));
+        let err = tool.get_command_detail(1).unwrap_err();
+        assert!(err.contains("reading command output"), "{}", err);
+        let result = tool.execute(
+            "omnish_get_output",
+            &serde_json::json!({"seq": 1, "command": "echo hi"}),
+        );
+        assert!(result.is_error);
+        assert!(result.content.contains("reading command output"));
+    }
+
+    #[test]
+    fn test_command_detail_no_stream_output_is_ok() {
+        let tool = make_tool(vec![make_cmd("echo hi", None, Some(0))]);
+        let detail = tool.get_command_detail(1).unwrap();
+        assert!(detail.contains("(no output recorded)"));
+        assert!(tool.get_command_detail(0).is_err());
+        assert!(tool.get_command_detail(2).is_err());
     }
 }

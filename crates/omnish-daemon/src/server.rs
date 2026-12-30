@@ -2665,7 +2665,10 @@ async fn run_agent_loop(
                                 }
                             }
 
-                            let (mut result, needs_summarization) = if tool_registry.plugin_type(&tc.name).is_some() {
+                            let (mut result, needs_summarization) = if tc.name == omnish_daemon::command_tool::TOOL_NAME {
+                                let session_id = state.cm.session_id.clone();
+                                (execute_omnish_command_tool(&merged_input, ctx, &session_id).await, false)
+                            } else if tool_registry.plugin_type(&tc.name).is_some() {
                                 if let Some(exe) = plugin_mgr.plugin_executable(&tc.name) {
                                     let (proxy, no_proxy) = {
                                         let dc = opts.daemon_config.read().unwrap();
@@ -3617,6 +3620,35 @@ fn format_full_compact(o: &FullCompactOutcome) -> String {
     out
 }
 
+struct CommandOutcome {
+    display: String,
+    is_error: bool,
+}
+
+impl CommandOutcome {
+    fn ok(display: impl Into<String>) -> Self {
+        Self {
+            display: display.into(),
+            is_error: false,
+        }
+    }
+
+    fn err(display: impl Into<String>) -> Self {
+        Self {
+            display: display.into(),
+            is_error: true,
+        }
+    }
+}
+
+fn cmd_outcome(outcome: CommandOutcome) -> serde_json::Value {
+    if outcome.is_error {
+        serde_json::json!({ "display": outcome.display, "is_error": true })
+    } else {
+        serde_json::json!({ "display": outcome.display })
+    }
+}
+
 fn cmd_display(s: impl Into<String>) -> serde_json::Value {
     serde_json::json!({ "display": s.into() })
 }
@@ -3819,7 +3851,6 @@ async fn build_resume_response(
 
 async fn handle_builtin_command(req: &Request, ctx: &HandlerCtx, llm_backend: &Arc<MultiBackend>) -> serde_json::Value {
     let mgr = &*ctx.session_mgr;
-    let task_mgr = &*ctx.task_mgr;
     let conv_mgr = &ctx.conv_mgr;
     let tool_registry = &*ctx.tool_registry;
     let formatter_mgr = &*ctx.formatter_mgr;
@@ -4165,33 +4196,137 @@ async fn handle_builtin_command(req: &Request, ctx: &HandlerCtx, llm_backend: &A
             };
             format_conversations_json(conv_mgr, active_threads, limit, host_filter).await
         }
-        "session" => match get_session_debug_info(&req.session_id, mgr).await {
-            Ok(info) => cmd_display(info),
-            Err(e) => cmd_display(format!("Error: {}", e)),
-        },
-        sub if sub == "commands" || sub.starts_with("commands ") => {
-            let args = sub.strip_prefix("commands").unwrap_or("").trim();
-            let count: usize = args.parse().unwrap_or(30);
-            cmd_display(command_query_tool.list_history(count, None))
+        "debug_help" | "session" | "daemon" => {
+            cmd_outcome(handle_debug_command(sub, ctx, &req.session_id).await)
         }
-        sub if sub == "command" || sub.starts_with("command ") => {
-            let args = sub.strip_prefix("command").unwrap_or("").trim();
-            match args.parse::<usize>() {
-                Ok(seq) => cmd_display(command_query_tool.get_command_detail(seq)),
-                Err(_) => cmd_display("Usage: /debug command <seq>".to_string()),
-            }
-        }
-        "daemon" => {
-            let mut lines = vec![format!("omnish-daemon {}", omnish_common::VERSION)];
-            lines.push(String::new());
-            let tm = task_mgr.lock().await;
-            lines.push(tm.format_list());
-            cmd_display(lines.join("\n"))
+        sub if sub == "commands"
+            || sub.starts_with("commands ")
+            || sub == "command"
+            || sub.starts_with("command ") =>
+        {
+            cmd_outcome(handle_debug_command(sub, ctx, &req.session_id).await)
         }
         sub if sub == "tasks" || sub.starts_with("tasks ") => {
-            cmd_display(handle_tasks_command(sub, ctx).await)
+            cmd_outcome(handle_tasks_command(sub, ctx).await)
         }
         other => cmd_display(format!("Unknown command: {}", other)),
+    }
+}
+
+fn debug_help_text() -> &'static str {
+    "/debug commands:\n\
+  /debug help\n\
+      Show this help.\n\
+  /debug session\n\
+      Show current session debug information.\n\
+  /debug daemon\n\
+      Show daemon version, scheduled tasks, and auto-update status.\n\
+  /debug commands [count]\n\
+      Show recent shell commands (default 30).\n\
+  /debug command <seq>\n\
+      Show full details of a recorded command by sequence number.\n\
+  /debug events\n\
+      Client-side event log (not available via omnish_command).\n\
+  /debug client\n\
+      Client debug state (not available via omnish_command).\n\
+  /debug log [path|off]\n\
+      Log keyboard input to a file (not available via omnish_command).\n\
+\n\
+omnish_command allows: /debug help, /debug session, /debug daemon, /debug commands [count], /debug command <seq>."
+}
+
+async fn handle_debug_command(
+    sub: &str,
+    ctx: &HandlerCtx,
+    session_id: &str,
+) -> CommandOutcome {
+    let parsed = match omnish_daemon::command_tool::parse_debug_sub(sub) {
+        Ok(parsed) => parsed,
+        Err(e) => return CommandOutcome::err(format!("Error: {}", e)),
+    };
+    match parsed {
+        omnish_daemon::command_tool::DebugCommand::Help => {
+            CommandOutcome::ok(debug_help_text().to_string())
+        }
+        omnish_daemon::command_tool::DebugCommand::Session => {
+            match get_session_debug_info(session_id, &ctx.session_mgr).await {
+                Ok(info) => CommandOutcome::ok(info),
+                Err(e) => CommandOutcome::err(format!("Error: {}", e)),
+            }
+        }
+        omnish_daemon::command_tool::DebugCommand::Daemon => {
+            let mut lines = vec![format!("omnish-daemon {}", omnish_common::VERSION)];
+            lines.push(String::new());
+            let tm = ctx.task_mgr.lock().await;
+            lines.push(tm.format_list());
+            CommandOutcome::ok(lines.join("\n"))
+        }
+        omnish_daemon::command_tool::DebugCommand::Commands(count) => {
+            let (commands, stream_reader) = ctx
+                .session_mgr
+                .get_all_commands_with_reader()
+                .await;
+            let tool = omnish_daemon::tools::command_query::CommandQueryTool::new(
+                commands,
+                stream_reader,
+            );
+            CommandOutcome::ok(tool.list_history(count, None))
+        }
+        omnish_daemon::command_tool::DebugCommand::Command(seq) => {
+            let (commands, stream_reader) = ctx
+                .session_mgr
+                .get_all_commands_with_reader()
+                .await;
+            let tool = omnish_daemon::tools::command_query::CommandQueryTool::new(
+                commands,
+                stream_reader,
+            );
+            match tool.get_command_detail(seq) {
+                Ok(detail) => CommandOutcome::ok(detail),
+                Err(e) => CommandOutcome::err(format!("Error: {}", e)),
+            }
+        }
+    }
+}
+
+async fn execute_omnish_command_tool(
+    input: &serde_json::Value,
+    ctx: &HandlerCtx,
+    session_id: &str,
+) -> omnish_llm::tool::ToolResult {
+    let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
+        return omnish_llm::tool::ToolResult {
+            tool_use_id: String::new(),
+            content: "Error: 'command' string is required".to_string(),
+            is_error: true,
+        };
+    };
+    let parsed = match omnish_daemon::command_tool::parse_model_command(command) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return omnish_llm::tool::ToolResult {
+                tool_use_id: String::new(),
+                content: format!("Error: {}", e),
+                is_error: true,
+            }
+        }
+    };
+    let outcome = match parsed.command {
+        omnish_daemon::command_tool::AllowedModelCommand::Tasks(sub) => {
+            handle_tasks_command(&sub, ctx).await
+        }
+        omnish_daemon::command_tool::AllowedModelCommand::Debug(sub) => {
+            handle_debug_command(&sub, ctx, session_id).await
+        }
+    };
+    let content = match parsed.limit.as_ref() {
+        Some(limit) => omnish_common::command::apply_limit(&outcome.display, limit),
+        None => outcome.display,
+    };
+    omnish_llm::tool::ToolResult {
+        tool_use_id: String::new(),
+        content,
+        is_error: outcome.is_error,
     }
 }
 
@@ -5259,7 +5394,7 @@ async fn format_tasks_list(ctx: &HandlerCtx) -> String {
     lines.join("\n")
 }
 
-async fn show_task(ctx: &HandlerCtx, name: &str) -> String {
+async fn show_task(ctx: &HandlerCtx, name: &str) -> Result<String, String> {
     let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
     match omnish_daemon::task_store::read_task_config(omnish_dir, name) {
         Ok(cfg) => {
@@ -5300,7 +5435,7 @@ async fn show_task(ctx: &HandlerCtx, name: &str) -> String {
             } else {
                 lines.push("Last run: never".to_string());
             }
-            lines.join("\n")
+            Ok(lines.join("\n"))
         }
         Err(err) => {
             let config = ctx.opts.daemon_config.read().unwrap();
@@ -5312,30 +5447,25 @@ async fn show_task(ctx: &HandlerCtx, name: &str) -> String {
                 for (key, value) in map.iter() {
                     lines.push(format!("  {} = {}", key, value));
                 }
-                lines.join("\n")
+                Ok(lines.join("\n"))
             } else {
-                format!("Error: task '{}' not found: {}", name, err)
+                Err(format!("task '{}' not found: {}", name, err))
             }
         }
     }
 }
 
-async fn run_task_command(ctx: &HandlerCtx, name: &str) -> String {
-    if let Err(e) = omnish_daemon::task_store::validate_task_name(name) {
-        return format!("Error: {}", e);
-    }
+async fn run_task_command(ctx: &HandlerCtx, name: &str) -> Result<String, String> {
+    omnish_daemon::task_store::validate_task_name(name)?;
     let Some(runtime) = ctx.task_ctx.agent_runtime.as_ref() else {
-        return "Error: agent runtime unavailable".to_string();
+        return Err("agent runtime unavailable".to_string());
     };
     let lease = match omnish_daemon::agent_task::try_acquire_task_run(runtime, name) {
         Some(lease) => lease,
-        None => return format!("Error: task '{}' is already running", name),
+        None => return Err(format!("task '{}' is already running", name)),
     };
     let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-    let config = match omnish_daemon::task_store::read_task_config(omnish_dir, name) {
-        Ok(config) => config,
-        Err(e) => return format!("Error: {}", e),
-    };
+    let config = omnish_daemon::task_store::read_task_config(omnish_dir, name)?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let tctx = ctx.task_ctx.clone();
     let task_name = name.to_string();
@@ -5365,7 +5495,10 @@ async fn run_task_command(ctx: &HandlerCtx, name: &str) -> String {
             ),
         }
     });
-    format!("Started task '{}' (run_id={})", name, run_id)
+    Ok(format!(
+        "Started task '{}' in background (run_id={}); use '/tasks logs {} {}' to check status",
+        name, run_id, name, run_id
+    ))
 }
 
 fn lock_task_operation_for_command(
@@ -5376,26 +5509,21 @@ fn lock_task_operation_for_command(
     match ctx.task_ctx.agent_runtime.as_ref() {
         Some(runtime) => match omnish_daemon::agent_task::try_lock_task_operation(runtime, name) {
             Some(guard) => Ok(Some(guard)),
-            None => Err(format!(
-                "Error: task '{}' is running or busy; cannot {}",
-                name, action
-            )),
+            None => Err(format!("task '{}' is running or busy; cannot {}", name, action)),
         },
         None => Ok(None),
     }
 }
 
-async fn set_builtin_task_enabled(ctx: &HandlerCtx, name: &str, enabled: bool) -> String {
-    let _op_guard = match lock_task_operation_for_command(ctx, name, "change enabled state") {
-        Ok(guard) => guard,
-        Err(e) => return e,
-    };
+async fn set_builtin_task_enabled(
+    ctx: &HandlerCtx,
+    name: &str,
+    enabled: bool,
+) -> Result<String, String> {
+    let _op_guard = lock_task_operation_for_command(ctx, name, "change enabled state")?;
     let key = format!("tasks.{}.enabled", name);
-    if let Err(e) =
-        omnish_common::config_edit::set_toml_value_nested_bool(&ctx.opts.config_path, &key, enabled)
-    {
-        return format!("Error: {:#}", e);
-    }
+    omnish_common::config_edit::set_toml_value_nested_bool(&ctx.opts.config_path, &key, enabled)
+        .map_err(|e| format!("{:#}", e))?;
     match std::fs::read_to_string(&ctx.opts.config_path)
         .ok()
         .and_then(|content| {
@@ -5407,48 +5535,110 @@ async fn set_builtin_task_enabled(ctx: &HandlerCtx, name: &str, enabled: bool) -
             *ctx.opts.daemon_config.write().unwrap() = new_config;
         }
         None => {
-            return format!(
-                "Error: failed to reload {} after writing {}",
+            return Err(format!(
+                "failed to reload {} after writing {}",
                 ctx.opts.config_path.display(),
                 key
-            )
+            ))
         }
     }
     if let Err(e) = reload_tasks_from_ctx(ctx).await {
-        return format!(
+        return Ok(format!(
             "{} built-in task '{}'\nWarning: task reload failed: {}",
             if enabled { "Enabled" } else { "Disabled" },
             name,
             e
-        );
+        ));
     }
-    format!(
+    Ok(format!(
         "{} built-in task '{}'",
         if enabled { "Enabled" } else { "Disabled" },
         name
-    )
+    ))
 }
 
-async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
-    let args = match omnish_daemon::task_store::shell_split(sub) {
-        Ok(args) => args,
-        Err(e) => return format!("Error: {}", e),
-    };
+fn tasks_help_text() -> &'static str {
+    "/tasks commands:\n\
+  /tasks\n\
+      List built-in and user agent tasks.\n\
+  /tasks help\n\
+      Show this help.\n\
+  /tasks hosts\n\
+      List currently online host agents.\n\
+  /tasks show <name>\n\
+      Show task config, targets, session, and last run.\n\
+  /tasks new <name> --schedule <cron> --targets <targets> --prompt <prompt> [--timeout <secs>] [--disabled]\n\
+      Create ~/.omnish/tasks/<name>.toml. targets is comma-separated user@host; host-only is accepted only if it matches one online agent. Cron accepts 5 or 6 fields. Default timeout is 600 seconds.\n\
+  /tasks edit <name> [--schedule <cron>] [--targets <targets>] [--prompt <prompt>] [--timeout <secs>] [--enabled|--disabled]\n\
+      Update selected fields. Task name is immutable and the session is preserved.\n\
+  /tasks enable <name>\n\
+  /tasks disable <name>\n\
+  /tasks run <name>\n\
+      Start a manual run in the background and print its run_id. Check completion via /tasks logs.\n\
+  /tasks stop <name>\n\
+      Request cancellation of a running task.\n\
+  /tasks logs <name> [run_id] [--tail N]\n\
+      Show recent run records (default tail 10).\n\
+  /tasks session <name> [--tail N]\n\
+  /tasks session <name> compact\n\
+  /tasks session <name> reset\n\
+  /tasks delete <name> [--purge]\n\
+      Default deletes config and soft-deletes the session, keeping logs. --purge also removes session files and logs. Client task workspaces are not deleted.\n\
+\n\
+omnish_command restrictions:\n\
+  - Available only in interactive chat, not in scheduled background tasks.\n\
+  - Built-in tasks cannot be created, edited, enabled, disabled, run, stopped, deleted, or session-managed via the tool.\n\
+  - 'delete --purge' and 'session reset' are rejected for the tool.\n\
+  - A running task cannot be deleted; stop it first.\n\
+  - Use quotes for prompts containing spaces or operators, for example --prompt \"CPU > 80%\"."
+}
+
+fn parse_delete_task_args(args: &[String]) -> Result<bool, String> {
+    match args {
+        [] => Ok(false),
+        [only] if only == "--purge" => Ok(true),
+        [other, ..] => Err(format!(
+            "unexpected argument '{}' for /tasks delete; only --purge is supported",
+            other
+        )),
+    }
+}
+
+async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> CommandOutcome {
+    match handle_tasks_command_inner(sub, ctx).await {
+        Ok(display) => CommandOutcome::ok(display),
+        Err(err) => CommandOutcome::err(format!("Error: {}", err)),
+    }
+}
+
+async fn handle_tasks_command_inner(
+    sub: &str,
+    ctx: &HandlerCtx,
+) -> Result<String, String> {
+    let args = omnish_daemon::task_store::shell_split(sub)?;
     let Some(first) = args.first() else {
-        return "Usage: /tasks".to_string();
+        return Err("Usage: /tasks".to_string());
     };
     if first != "tasks" {
-        return "Usage: /tasks".to_string();
+        return Err("Usage: /tasks".to_string());
     }
     let args = &args[1..];
     match args.first().map(String::as_str) {
-        None => format_tasks_list(ctx).await,
+        None => Ok(format_tasks_list(ctx).await),
+        Some("help") if args.len() == 1 => Ok(tasks_help_text().to_string()),
         Some("hosts") if args.len() == 1 => {
-            let agents = ctx.host_registry.lock().await.list().into_iter().cloned().collect::<Vec<_>>();
+            let agents = ctx
+                .host_registry
+                .lock()
+                .await
+                .list()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
             if agents.is_empty() {
-                return "No online agents.".to_string();
+                return Ok("No online agents.".to_string());
             }
-            agents
+            Ok(agents
                 .iter()
                 .map(|a| {
                     format!(
@@ -5457,41 +5647,27 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
                     )
                 })
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n"))
         }
         Some("show") if args.len() == 2 => show_task(ctx, &args[1]).await,
         Some("new") if args.len() >= 2 => {
             let name = args[1].clone();
-            if let Err(e) = omnish_daemon::task_store::validate_task_name(&name) {
-                return format!("Error: {}", e);
-            }
-            let flags = match parse_task_change_flags(&args[2..]) {
-                Ok(flags) => flags,
-                Err(e) => return format!("Error: {}", e),
-            };
-            let schedule = match flags.schedule {
-                Some(s) => s,
-                None => return "Error: --schedule is required".to_string(),
-            };
-            let targets_raw = match flags.targets {
-                Some(t) => t,
-                None => return "Error: --targets is required".to_string(),
-            };
-            let targets = match resolve_task_targets(&ctx.host_registry, &targets_raw).await {
-                Ok(t) => t,
-                Err(e) => return format!("Error: {}", e),
-            };
-            let prompt = match flags.prompt {
-                Some(p) => p,
-                None => return "Error: --prompt is required".to_string(),
-            };
-            let _op_guard = match lock_task_operation_for_command(ctx, &name, "create task") {
-                Ok(guard) => guard,
-                Err(e) => return e,
-            };
+            omnish_daemon::task_store::validate_task_name(&name)?;
+            let flags = parse_task_change_flags(&args[2..])?;
+            let schedule = flags
+                .schedule
+                .ok_or_else(|| "--schedule is required".to_string())?;
+            let targets_raw = flags
+                .targets
+                .ok_or_else(|| "--targets is required".to_string())?;
+            let targets = resolve_task_targets(&ctx.host_registry, &targets_raw).await?;
+            let prompt = flags
+                .prompt
+                .ok_or_else(|| "--prompt is required".to_string())?;
+            let _op_guard = lock_task_operation_for_command(ctx, &name, "create task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
             if omnish_daemon::task_store::task_config_path(omnish_dir, &name).exists() {
-                return format!("Error: task '{}' already exists", name);
+                return Err(format!("task '{}' already exists", name));
             }
             let config = omnish_daemon::task_store::TaskFileConfig {
                 schedule,
@@ -5500,48 +5676,30 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
                 prompt,
                 timeout_secs: flags.timeout_secs.unwrap_or(600),
             };
-            match omnish_daemon::task_store::write_task_config(omnish_dir, &name, config) {
-                Ok(cfg) => {
-                    let mut msg = format!(
-                        "Created task '{}' (schedule={}, targets={}, enabled={})",
-                        name,
-                        cfg.schedule,
-                        cfg.targets.join(","),
-                        cfg.enabled
-                    );
-                    if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                        msg.push_str(&format!("\nWarning: task reload failed: {}", e));
-                    }
-                    msg
-                }
-                Err(e) => format!("Error: {}", e),
+            let cfg = omnish_daemon::task_store::write_task_config(omnish_dir, &name, config)?;
+            let mut msg = format!(
+                "Created task '{}' (schedule={}, targets={}, enabled={})",
+                name,
+                cfg.schedule,
+                cfg.targets.join(","),
+                cfg.enabled
+            );
+            if let Err(e) = reload_tasks_from_ctx(ctx).await {
+                msg.push_str(&format!("\nWarning: task reload failed: {}", e));
             }
+            Ok(msg)
         }
         Some("edit") if args.len() >= 2 => {
             let name = args[1].clone();
-            if let Err(e) = omnish_daemon::task_store::validate_task_name(&name) {
-                return format!("Error: {}", e);
-            }
-            let flags = match parse_task_change_flags(&args[2..]) {
-                Ok(flags) => flags,
-                Err(e) => return format!("Error: {}", e),
-            };
+            omnish_daemon::task_store::validate_task_name(&name)?;
+            let flags = parse_task_change_flags(&args[2..])?;
             let resolved_targets = match flags.targets {
-                Some(targets_raw) => match resolve_task_targets(&ctx.host_registry, &targets_raw).await {
-                    Ok(targets) => Some(targets),
-                    Err(e) => return format!("Error: {}", e),
-                },
+                Some(targets_raw) => Some(resolve_task_targets(&ctx.host_registry, &targets_raw).await?),
                 None => None,
             };
-            let _op_guard = match lock_task_operation_for_command(ctx, &name, "edit task") {
-                Ok(guard) => guard,
-                Err(e) => return e,
-            };
+            let _op_guard = lock_task_operation_for_command(ctx, &name, "edit task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = match omnish_daemon::task_store::read_task_config(omnish_dir, &name) {
-                Ok(cfg) => cfg,
-                Err(e) => return format!("Error: {}", e),
-            };
+            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
             if let Some(schedule) = flags.schedule {
                 cfg.schedule = schedule;
             }
@@ -5557,115 +5715,79 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
             if let Some(enabled) = flags.enabled {
                 cfg.enabled = enabled;
             }
-            match omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg) {
-                Ok(cfg) => {
-                    let mut msg = format!(
-                        "Updated task '{}' (schedule={}, targets={}, enabled={})",
-                        name,
-                        cfg.schedule,
-                        cfg.targets.join(","),
-                        cfg.enabled
-                    );
-                    if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                        msg.push_str(&format!("\nWarning: task reload failed: {}", e));
-                    }
-                    msg
-                }
-                Err(e) => format!("Error: {}", e),
+            let cfg = omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
+            let mut msg = format!(
+                "Updated task '{}' (schedule={}, targets={}, enabled={})",
+                name,
+                cfg.schedule,
+                cfg.targets.join(","),
+                cfg.enabled
+            );
+            if let Err(e) = reload_tasks_from_ctx(ctx).await {
+                msg.push_str(&format!("\nWarning: task reload failed: {}", e));
             }
+            Ok(msg)
         }
         Some("enable") if args.len() == 2 => {
             let name = args[1].clone();
             if omnish_daemon::task_store::is_builtin_task_name(&name) {
                 return set_builtin_task_enabled(ctx, &name, true).await;
             }
-            if let Err(e) = omnish_daemon::task_store::validate_task_name(&name) {
-                return format!("Error: {}", e);
-            }
-            let _op_guard = match lock_task_operation_for_command(ctx, &name, "enable task") {
-                Ok(guard) => guard,
-                Err(e) => return e,
-            };
+            omnish_daemon::task_store::validate_task_name(&name)?;
+            let _op_guard = lock_task_operation_for_command(ctx, &name, "enable task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = match omnish_daemon::task_store::read_task_config(omnish_dir, &name) {
-                Ok(cfg) => cfg,
-                Err(e) => return format!("Error: {}", e),
-            };
+            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
             cfg.enabled = true;
-            match omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg) {
-                Ok(_) => {
-                    if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                        return format!("Enabled task '{}'\nWarning: task reload failed: {}", name, e);
-                    }
-                    format!("Enabled task '{}'", name)
-                }
-                Err(e) => format!("Error: {}", e),
+            omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
+            if let Err(e) = reload_tasks_from_ctx(ctx).await {
+                return Ok(format!(
+                    "Enabled task '{}'\nWarning: task reload failed: {}",
+                    name, e
+                ));
             }
+            Ok(format!("Enabled task '{}'", name))
         }
         Some("disable") if args.len() == 2 => {
             let name = args[1].clone();
             if omnish_daemon::task_store::is_builtin_task_name(&name) {
                 return set_builtin_task_enabled(ctx, &name, false).await;
             }
-            if let Err(e) = omnish_daemon::task_store::validate_task_name(&name) {
-                return format!("Error: {}", e);
-            }
-            let _op_guard = match lock_task_operation_for_command(ctx, &name, "disable task") {
-                Ok(guard) => guard,
-                Err(e) => return e,
-            };
+            omnish_daemon::task_store::validate_task_name(&name)?;
+            let _op_guard = lock_task_operation_for_command(ctx, &name, "disable task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = match omnish_daemon::task_store::read_task_config(omnish_dir, &name) {
-                Ok(cfg) => cfg,
-                Err(e) => return format!("Error: {}", e),
-            };
+            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
             cfg.enabled = false;
-            match omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg) {
-                Ok(_) => {
-                    if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                        return format!(
-                            "Disabled task '{}'\nWarning: task reload failed: {}",
-                            name, e
-                        );
-                    }
-                    format!("Disabled task '{}'", name)
-                }
-                Err(e) => format!("Error: {}", e),
+            omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
+            if let Err(e) = reload_tasks_from_ctx(ctx).await {
+                return Ok(format!(
+                    "Disabled task '{}'\nWarning: task reload failed: {}",
+                    name, e
+                ));
             }
+            Ok(format!("Disabled task '{}'", name))
         }
         Some("delete") if args.len() >= 2 => {
             let name = args[1].clone();
-            let flags = match parse_task_change_flags(&args[2..]) {
-                Ok(flags) => flags,
-                Err(e) => return format!("Error: {}", e),
-            };
-            if let Err(e) = omnish_daemon::task_store::validate_task_name(&name) {
-                return format!("Error: {}", e);
-            }
-            let _op_guard = match lock_task_operation_for_command(ctx, &name, "delete task") {
-                Ok(guard) => guard,
-                Err(_) => {
-                    return format!(
-                        "Error: task '{}' is running or busy; stop it before deleting",
+            let purge = parse_delete_task_args(&args[2..])?;
+            omnish_daemon::task_store::validate_task_name(&name)?;
+            let _op_guard = lock_task_operation_for_command(ctx, &name, "delete task")
+                .map_err(|_| {
+                    format!(
+                        "task '{}' is running or busy; stop it before deleting",
                         name
                     )
-                }
-            };
+                })?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            if let Err(e) = omnish_daemon::task_store::read_task_config(omnish_dir, &name) {
-                return format!("Error: {}", e);
-            }
-            if let Err(e) = omnish_daemon::task_store::delete_task_config(omnish_dir, &name) {
-                return format!("Error: {}", e);
-            }
+            omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
+            omnish_daemon::task_store::delete_task_config(omnish_dir, &name)?;
             if let Some(tid) = ctx.conv_mgr.find_task_thread(&name) {
-                if flags.purge {
+                if purge {
                     ctx.conv_mgr.purge_thread(&tid);
                 } else {
                     ctx.conv_mgr.delete_thread(&tid);
                 }
             }
-            if flags.purge {
+            if purge {
                 let _ = std::fs::remove_file(omnish_daemon::task_store::run_log_path(
                     omnish_dir, &name,
                 ));
@@ -5674,18 +5796,20 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
             if let Err(e) = reload_tasks_from_ctx(ctx).await {
                 msg.push_str(&format!("\nWarning: task reload failed: {}", e));
             }
-            msg
+            Ok(msg)
         }
         Some("run") if args.len() == 2 => run_task_command(ctx, &args[1]).await,
         Some("stop") if args.len() == 2 => {
             let name = &args[1];
-            let Some(runtime) = ctx.task_ctx.agent_runtime.as_ref() else {
-                return "Error: agent runtime unavailable".to_string();
-            };
+            let runtime = ctx
+                .task_ctx
+                .agent_runtime
+                .as_ref()
+                .ok_or_else(|| "agent runtime unavailable".to_string())?;
             if omnish_daemon::agent_task::request_task_cancel(runtime, name) {
-                format!("Cancellation requested for task '{}'", name)
+                Ok(format!("Cancellation requested for task '{}'", name))
             } else {
-                format!("Error: task '{}' is not running", name)
+                Err(format!("task '{}' is not running", name))
             }
         }
         Some("logs") if args.len() >= 2 => {
@@ -5702,31 +5826,24 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
                 };
                 match key {
                     "--tail" => {
-                        let value = match flag_value(args, &mut i, inline, key) {
-                            Ok(v) => v,
-                            Err(e) => return format!("Error: {}", e),
-                        };
-                        tail = match value.parse::<usize>() {
-                            Ok(v) => v,
-                            Err(_) => return format!("Error: invalid tail '{}'", value),
-                        };
+                        let value = flag_value(args, &mut i, inline, key)?;
+                        tail = value
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid tail '{}'", value))?;
                     }
                     other if other.starts_with("--") => {
-                        return format!("Error: unknown option '{}'", other)
+                        return Err(format!("unknown option '{}'", other))
                     }
                     other => {
                         if run_id.is_some() {
-                            return format!("Error: unexpected argument '{}'", other);
+                            return Err(format!("unexpected argument '{}'", other));
                         }
                         run_id = Some(other.to_string());
                     }
                 }
             }
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let logs = match omnish_daemon::task_store::load_run_logs(omnish_dir, &name) {
-                Ok(logs) => logs,
-                Err(e) => return format!("Error: {}", e),
-            };
+            let logs = omnish_daemon::task_store::load_run_logs(omnish_dir, &name)?;
             let filtered: Vec<&serde_json::Value> = logs
                 .iter()
                 .filter(|entry| {
@@ -5736,73 +5853,46 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
                 })
                 .collect();
             if filtered.is_empty() {
-                return format!("No run logs for task '{}'", name);
+                return Err(format!("No run logs for task '{}'", name));
             }
             let start = filtered.len().saturating_sub(tail);
-            filtered[start..]
+            Ok(filtered[start..]
                 .iter()
                 .map(|entry| format_run_entry(entry))
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n"))
         }
         Some("session") if args.len() >= 2 => {
-            let name = args[1].clone();
-            let mut action: Option<&str> = None;
-            let mut tail = 20usize;
-            let mut i = 2;
-            while i < args.len() {
-                let arg = &args[i];
-                i += 1;
-                let (key, inline) = match arg.split_once('=') {
-                    Some((k, v)) => (k, Some(v)),
-                    None => (arg.as_str(), None),
-                };
-                match key {
-                    "--tail" => {
-                        let value = match flag_value(args, &mut i, inline, key) {
-                            Ok(v) => v,
-                            Err(e) => return format!("Error: {}", e),
-                        };
-                        tail = match value.parse::<usize>() {
-                            Ok(v) => v,
-                            Err(_) => return format!("Error: invalid tail '{}'", value),
-                        };
-                    }
-                    "compact" | "reset" => {
-                        if action.is_some() {
-                            return format!("Error: unexpected argument '{}'", arg);
-                        }
-                        action = Some(if key == "compact" { "compact" } else { "reset" });
-                    }
-                    other => return format!("Error: unexpected argument '{}'", other),
-                }
-            }
-            let _session_op_guard = if matches!(action, Some("compact") | Some("reset")) {
+            let session = omnish_daemon::task_store::parse_task_session_args(args)?;
+            let name = session.name.clone();
+            let action = session.action;
+            let tail = session.tail;
+            let _session_op_guard = if action != omnish_daemon::task_store::TaskSessionAction::View {
                 match ctx.task_ctx.agent_runtime.as_ref() {
-                    Some(runtime) => match omnish_daemon::agent_task::try_lock_task_operation(
-                        runtime, &name,
-                    ) {
-                        Some(guard) => Some(guard),
-                        None => {
-                            return format!(
-                                "Error: task '{}' is running or busy; stop it before managing its session",
-                                name
-                            )
-                        }
-                    },
+                    Some(runtime) => Some(
+                        omnish_daemon::agent_task::try_lock_task_operation(runtime, &name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "task '{}' is running or busy; stop it before managing its session",
+                                    name
+                                )
+                            })?,
+                    ),
                     None => None,
                 }
             } else {
                 None
             };
             let Some(tid) = ctx.conv_mgr.find_task_thread(&name) else {
-                return match action {
-                    Some("reset") => format!("Task '{}' has no session to reset", name),
+                return Err(match action {
+                    omnish_daemon::task_store::TaskSessionAction::Reset => {
+                        format!("Task '{}' has no session to reset", name)
+                    }
                     _ => format!("Task '{}' has no session yet", name),
-                };
+                });
             };
             match action {
-                Some("compact") => {
+                omnish_daemon::task_store::TaskSessionAction::Compact => {
                     let multi = ctx.llm();
                     let meta = ctx.conv_mgr.load_meta(&tid);
                     let backend = meta
@@ -5819,30 +5909,35 @@ async fn handle_tasks_command(sub: &str, ctx: &HandlerCtx) -> String {
                     )
                     .await
                     {
-                        Ok(true) => format!("Compacted task session for '{}'", name),
-                        Ok(false) => format!("Nothing to compact for task '{}'", name),
-                        Err(e) => format!("Error: compaction failed: {:#}", e),
+                        Ok(true) => Ok(format!("Compacted task session for '{}'", name)),
+                        Ok(false) => Ok(format!("Nothing to compact for task '{}'", name)),
+                        Err(e) => Err(format!("compaction failed: {:#}", e)),
                     }
                 }
-                Some("reset") => {
+                omnish_daemon::task_store::TaskSessionAction::Reset => {
                     ctx.conv_mgr.delete_thread(&tid);
-                    format!(
+                    Ok(format!(
                         "Reset task session for '{}'; a new session will be created on the next run",
                         name
-                    )
+                    ))
                 }
-                _ => {
+                omnish_daemon::task_store::TaskSessionAction::View => {
                     let msgs = ctx.conv_mgr.load_raw_messages(&tid);
                     let body = format_task_session_messages(&msgs, tail);
                     if body.trim().is_empty() {
-                        format!("Task '{}' session {} is empty", name, tid)
+                        Ok(format!("Task '{}' session {} is empty", name, tid))
                     } else {
-                        format!("Task session: {} ({} messages)\n\n{}", tid, msgs.len(), body)
+                        Ok(format!(
+                            "Task session: {} ({} messages)\n\n{}",
+                            tid,
+                            msgs.len(),
+                            body
+                        ))
                     }
                 }
             }
         }
-        _ => "Usage: /tasks [hosts|show <name>|new <name> --schedule <cron> --targets <targets> --prompt <prompt>|edit <name> [flags]|enable <name>|disable <name>|run <name>|stop <name>|logs <name> [run_id] [--tail N]|session <name> [compact|reset] [--tail N]|delete <name> [--purge]]".to_string(),
+        _ => Err("Usage: /tasks [hosts|show <name>|new <name> --schedule <cron> --targets <targets> --prompt <prompt>|edit <name> [flags]|enable <name>|disable <name>|run <name>|stop <name>|logs <name> [run_id] [--tail N]|session <name> [compact|reset] [--tail N]|delete <name> [--purge]]".to_string()),
     }
 }
 
@@ -6259,6 +6354,252 @@ mod tests {
 
     fn tool_call(name: &str, input: serde_json::Value) -> omnish_llm::tool::ToolCall {
         omnish_llm::tool::ToolCall { id: "id".into(), name: name.into(), input, extra: Default::default() }
+    }
+
+    async fn test_handler_ctx(dir: &std::path::Path) -> HandlerCtx {
+        let session_mgr = Arc::new(SessionManager::new(
+            dir.to_path_buf(),
+            Default::default(),
+        ));
+        let conv_mgr = Arc::new(ConversationManager::new(dir.join("threads")));
+        let llm_holder: SharedLlmBackend = Arc::new(std::sync::RwLock::new(Arc::new(
+            MultiBackend::from_single(Arc::new(
+                omnish_llm::backend::UnavailableBackend,
+            )),
+        )));
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            omnish_common::config::DaemonConfig::default(),
+        ));
+        let plugins_dir = dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).ok();
+        let empty_plugins = HashMap::new();
+        let plugin_mgr = Arc::new(PluginManager::load(&plugins_dir, &empty_plugins));
+        let tool_registry = Arc::new(omnish_daemon::tool_registry::ToolRegistry::new());
+        omnish_daemon::command_tool::register(&tool_registry);
+        let host_registry = omnish_daemon::host_registry::new_host_registry();
+        let pending_agent_tool_calls: omnish_daemon::agent_task::PendingAgentToolCalls =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let agent_runtime = Arc::new(omnish_daemon::agent_task::AgentTaskRuntime {
+            host_registry: Arc::clone(&host_registry),
+            tool_registry: Arc::clone(&tool_registry),
+            plugin_mgr: Arc::clone(&plugin_mgr),
+            pending_tool_calls: Arc::clone(&pending_agent_tool_calls),
+            running_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            task_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            task_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        });
+        let push_registry: PushRegistry =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let plugin_bundler = Arc::new(
+            omnish_daemon::plugin_bundle::PluginBundler::new(dir.join("plugins")),
+        );
+        let daemon = Arc::new(omnish_daemon::task_mgr::DaemonContext {
+            omnish_dir: dir.to_path_buf(),
+            restart_signal: Arc::new(tokio::sync::Notify::new()),
+            update_cache: Arc::new(omnish_daemon::update_cache::UpdateCache::new(dir)),
+            plugin_bundler: Arc::clone(&plugin_bundler),
+            push_registry: Arc::clone(&push_registry),
+        });
+        let task_ctx = omnish_daemon::task_mgr::TaskContext {
+            session_mgr: Arc::clone(&session_mgr),
+            conv_mgr: Arc::clone(&conv_mgr),
+            llm_backend: Arc::clone(&llm_holder),
+            daemon: Arc::clone(&daemon),
+            daemon_config: Arc::clone(&daemon_config),
+            agent_runtime: Some(agent_runtime),
+        };
+        let opts = Arc::new(ServerOpts {
+            sandbox_rules: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            config_path: dir.join("daemon.toml"),
+            daemon_config: Arc::clone(&daemon_config),
+        });
+        HandlerCtx {
+            session_mgr,
+            llm_holder,
+            task_mgr: Arc::new(Mutex::new(TaskManager::new().await.unwrap())),
+            task_ctx,
+            conv_mgr,
+            plugin_mgr,
+            tool_registry,
+            formatter_mgr: Arc::new(omnish_daemon::formatter_mgr::FormatterManager::new()),
+            pending_loops: Arc::new(Mutex::new(HashMap::new())),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            thread_generations: Arc::new(Mutex::new(HashMap::new())),
+            active_threads: Arc::new(Mutex::new(HashMap::new())),
+            opts,
+            update_cache: Arc::new(omnish_daemon::update_cache::UpdateCache::new(dir)),
+            plugin_bundler,
+            io_requests: Arc::new(AtomicU64::new(0)),
+            io_bytes: Arc::new(AtomicU64::new(0)),
+            push_registry,
+            host_registry,
+            pending_agent_tool_calls,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_omnish_command_tool_matches_hand_and_enforces_whitelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        let llm = Arc::new(MultiBackend::from_single(Arc::new(
+            omnish_llm::backend::UnavailableBackend,
+        )));
+
+        let created = execute_omnish_command_tool(
+            &serde_json::json!({
+                "command": "/tasks new demo --schedule \"0 * * * *\" --targets test@host --prompt \"collect status\""
+            }),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.content);
+        assert!(dir.path().join("tasks/demo.toml").is_file());
+
+        let hand = handle_builtin_command(
+            &Request {
+                request_id: "r".to_string(),
+                session_id: "sess".to_string(),
+                query: "__cmd:tasks show demo".to_string(),
+                scope: RequestScope::CurrentSession,
+            },
+            &ctx,
+            &llm,
+        )
+        .await;
+        let hand_display = hand["display"].as_str().unwrap().to_string();
+        let tool = execute_omnish_command_tool(
+            &serde_json::json!({"command": "/tasks show demo"}),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(!tool.is_error, "{}", tool.content);
+        assert_eq!(tool.content, hand_display);
+
+        for (hand_query, tool_command) in [
+            ("__cmd:tasks help", "/tasks help"),
+            ("__cmd:debug_help", "/debug help"),
+            ("__cmd:daemon", "/debug daemon"),
+        ] {
+            let hand = handle_builtin_command(
+                &Request {
+                    request_id: "r".to_string(),
+                    session_id: "sess".to_string(),
+                    query: hand_query.to_string(),
+                    scope: RequestScope::CurrentSession,
+                },
+                &ctx,
+                &llm,
+            )
+            .await;
+            let tool = execute_omnish_command_tool(
+                &serde_json::json!({"command": tool_command}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert_eq!(tool.content, hand["display"].as_str().unwrap());
+            assert!(!tool.is_error);
+        }
+
+        let rejected = execute_omnish_command_tool(
+            &serde_json::json!({"command": "/tasks delete demo --purge"}),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(rejected.is_error);
+        assert!(dir.path().join("tasks/demo.toml").is_file());
+
+        let bad_delete = execute_omnish_command_tool(
+            &serde_json::json!({"command": "/tasks delete demo --disabled"}),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(bad_delete.is_error);
+        assert!(dir.path().join("tasks/demo.toml").is_file());
+
+        let thread_id = ctx.conv_mgr.find_or_create_task_thread("demo");
+        ctx.conv_mgr.append_messages(
+            &thread_id,
+            &[serde_json::json!({"role": "user", "content": "keep me"})],
+        );
+        let before = ctx.conv_mgr.load_raw_messages(&thread_id);
+        for reset_command in [
+            "/tasks session demo reset",
+            "/tasks session demo reset=false",
+            "/tasks session demo compact=false",
+        ] {
+            let result = execute_omnish_command_tool(
+                &serde_json::json!({"command": reset_command}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert!(result.is_error, "expected rejection for {}", reset_command);
+            assert_eq!(ctx.conv_mgr.find_task_thread("demo").as_deref(), Some(thread_id.as_str()));
+            assert_eq!(ctx.conv_mgr.load_raw_messages(&thread_id), before);
+        }
+
+        for (hand_query, tool_command) in [
+            ("__cmd:commands abc", "/debug commands abc"),
+            ("__cmd:commands 0", "/debug commands 0"),
+            ("__cmd:command 0", "/debug command 0"),
+        ] {
+            let hand = handle_builtin_command(
+                &Request {
+                    request_id: "r".to_string(),
+                    session_id: "sess".to_string(),
+                    query: hand_query.to_string(),
+                    scope: RequestScope::CurrentSession,
+                },
+                &ctx,
+                &llm,
+            )
+            .await;
+            let tool = execute_omnish_command_tool(
+                &serde_json::json!({"command": tool_command}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert_eq!(tool.content, hand["display"].as_str().unwrap());
+            assert_eq!(tool.is_error, hand["is_error"].as_bool().unwrap_or(false));
+            assert!(tool.is_error);
+        }
+
+        let runtime = ctx.task_ctx.agent_runtime.as_ref().unwrap();
+        let lease = omnish_daemon::agent_task::try_acquire_task_run(runtime, "demo").unwrap();
+        let running_delete = execute_omnish_command_tool(
+            &serde_json::json!({"command": "/tasks delete demo"}),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(running_delete.is_error);
+        assert!(dir.path().join("tasks/demo.toml").is_file());
+        drop(lease);
+
+        for rejected_command in [
+            "/config",
+            "/debug log /tmp/x",
+            "/debug events",
+            "/tasks enable auto_update",
+            "/tasks session demo reset",
+            "/tasks delete demo > /tmp/out",
+            "__cmd:tasks",
+        ] {
+            let result = execute_omnish_command_tool(
+                &serde_json::json!({"command": rejected_command}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert!(result.is_error, "expected rejection for {}", rejected_command);
+        }
+        assert!(dir.path().join("tasks/demo.toml").is_file());
     }
 
     #[test]

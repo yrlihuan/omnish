@@ -244,60 +244,77 @@ pub fn last_run_entry(omnish_dir: &Path, name: &str) -> Option<serde_json::Value
     load_run_logs(omnish_dir, name).ok()?.into_iter().last()
 }
 
-/// Shell-like argument splitting for `/tasks` commands.
-pub fn shell_split(input: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut has_token = false;
-    let mut chars = input.chars().peekable();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskSessionAction {
+    View,
+    Compact,
+    Reset,
+}
 
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                has_token = true;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSessionArgs {
+    pub name: String,
+    pub action: TaskSessionAction,
+    pub tail: usize,
+}
+
+/// Parse `/tasks session ...` arguments (expects `args[0] == "session"`).
+/// This parser is shared by the tool whitelist and the daemon handler.
+pub fn parse_task_session_args(args: &[String]) -> Result<TaskSessionArgs, String> {
+    if args.first().map(String::as_str) != Some("session") {
+        return Err("expected /tasks session".to_string());
+    }
+    let name = args
+        .get(1)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "usage: /tasks session <name> [compact|reset] [--tail N]".to_string())?
+        .clone();
+    let mut action = TaskSessionAction::View;
+    let mut tail = 20usize;
+    let mut i = 2;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--tail" {
+            if i >= args.len() {
+                return Err("missing value for --tail".to_string());
             }
-            '"' if !in_single => {
-                in_double = !in_double;
-                has_token = true;
+            let value = &args[i];
+            i += 1;
+            tail = value
+                .parse::<usize>()
+                .map_err(|_| format!("invalid tail '{}'", value))?;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--tail=") {
+            tail = value
+                .parse::<usize>()
+                .map_err(|_| format!("invalid tail '{}'", value))?;
+            continue;
+        }
+        if arg == "compact" || arg == "reset" {
+            if action != TaskSessionAction::View {
+                return Err(format!("unexpected argument '{}'", arg));
             }
-            '\\' if !in_single => {
-                if in_double {
-                    match chars.peek().copied() {
-                        Some('"') | Some('\\') | Some('\'') => {
-                            current.push(chars.next().unwrap());
-                        }
-                        _ => current.push('\\'),
-                    }
-                } else if let Some(next) = chars.next() {
-                    current.push(next);
-                } else {
-                    return Err("trailing backslash".to_string());
-                }
-                has_token = true;
-            }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if has_token {
-                    args.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                current.push(c);
-                has_token = true;
+            action = if arg == "compact" {
+                TaskSessionAction::Compact
+            } else {
+                TaskSessionAction::Reset
+            };
+            continue;
+        }
+        if let Some(key) = arg.split('=').next() {
+            if key == "compact" || key == "reset" {
+                return Err(format!("'{}' does not take a value", key));
             }
         }
+        return Err(format!("unexpected argument '{}'", arg));
     }
-    if in_single || in_double {
-        return Err("unterminated quote".to_string());
-    }
-    if has_token {
-        args.push(current);
-    }
-    Ok(args)
+    Ok(TaskSessionArgs { name, action, tail })
 }
+
+/// Shell-like argument splitting for `/tasks` commands.
+pub use omnish_common::command::shell_split;
 
 #[cfg(test)]
 mod tests {

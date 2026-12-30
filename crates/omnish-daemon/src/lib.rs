@@ -17,6 +17,7 @@ pub mod agent_task;
 pub mod auto_update;
 pub mod update_cache;
 pub mod clients_history;
+pub mod command_tool;
 pub mod compact;
 pub mod conversation_mgr;
 pub mod daily_notes;
