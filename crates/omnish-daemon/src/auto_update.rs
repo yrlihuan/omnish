@@ -28,6 +28,15 @@ impl ScheduledTask for AutoUpdateTask {
         self.config.get_bool("enabled", true)
     }
 
+    fn config_fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.schedule,
+            self.enabled(),
+            crate::task_mgr::config_fingerprint(&self.config)
+        )
+    }
+
     fn defaults() -> std::collections::HashMap<String, serde_json::Value> {
         [
             ("enabled".into(), serde_json::json!(true)),

@@ -21,6 +21,7 @@ pub struct DaemonContext {
 }
 
 /// Everything a scheduled task needs to build its job closure.
+#[derive(Clone)]
 pub struct TaskContext {
     pub session_mgr: Arc<SessionManager>,
     pub conv_mgr: Arc<ConversationManager>,
@@ -41,14 +42,23 @@ pub trait ScheduledTask: Send + Sync {
     fn enabled(&self) -> bool;
     /// Build the tokio-cron-scheduler Job using the shared context.
     fn create_job(&self, ctx: &TaskContext) -> Result<Job>;
+    /// Effective configuration fingerprint used for incremental reloads.
+    fn config_fingerprint(&self) -> String;
     /// Default config values for this task (injected into ConfigMap.defaults).
     fn defaults() -> HashMap<String, serde_json::Value> where Self: Sized;
+}
+
+pub fn config_fingerprint(config: &omnish_common::config::ConfigMap) -> String {
+    let mut items: Vec<(&String, &serde_json::Value)> = config.iter().collect();
+    items.sort_by(|a, b| a.0.cmp(b.0));
+    serde_json::to_string(&items).unwrap_or_default()
 }
 
 struct TaskEntry {
     uuid: Uuid,
     cron: String,
     enabled: bool,
+    fingerprint: String,
 }
 
 pub struct TaskManager {
@@ -66,6 +76,16 @@ impl TaskManager {
     }
 
     pub async fn register(&mut self, name: &str, cron: &str, job: Job) -> Result<()> {
+        self.register_with_fingerprint(name, cron, job, String::new()).await
+    }
+
+    async fn register_with_fingerprint(
+        &mut self,
+        name: &str,
+        cron: &str,
+        job: Job,
+        fingerprint: String,
+    ) -> Result<()> {
         if self.tasks.contains_key(name) {
             anyhow::bail!("task '{}' is already registered", name);
         }
@@ -74,6 +94,7 @@ impl TaskManager {
             uuid,
             cron: cron.to_string(),
             enabled: true,
+            fingerprint,
         });
         tracing::info!("registered task '{}' with schedule '{}'", name, cron);
         Ok(())
@@ -117,47 +138,90 @@ impl TaskManager {
         lines.join("\n")
     }
 
-    /// Reload all tasks unconditionally: remove every registered job and
-    /// re-register from the supplied task list. Captures the full set of
-    /// config fields (period, idle_minutes, check_url, prompts, etc.) that
-    /// would otherwise be invisible to a diff based on enabled+schedule
-    /// alone.
-    ///
-    /// Cron expressions schedule by wall-clock time, so re-registering does
-    /// not shift trigger times; config changes are infrequent enough that
-    /// rebuilding the small number of tasks is cheaper than maintaining a
-    /// per-field fingerprint.
+    /// Reconcile scheduled jobs with the supplied task list. Unchanged tasks
+    /// keep their existing job UUID; only added, removed, disabled, or
+    /// config-changed tasks are updated.
     pub async fn reload(
         &mut self,
         tasks: &[Box<dyn ScheduledTask>],
         ctx: &TaskContext,
     ) -> Result<()> {
-        let prev_uuids: Vec<Uuid> = self.tasks.values().map(|e| e.uuid).collect();
-        for uuid in prev_uuids {
-            if let Err(e) = self.scheduler.remove(&uuid).await {
-                tracing::warn!("failed to remove task during reload: {}", e);
-            }
-        }
-        self.tasks.clear();
+        self.reconcile(tasks, ctx).await
+    }
 
+    /// Incrementally reconcile scheduled jobs with the desired task list.
+    /// Unchanged tasks keep their existing job UUID; only added, removed,
+    /// disabled, or config-changed tasks are touched.
+    pub async fn reconcile(
+        &mut self,
+        tasks: &[Box<dyn ScheduledTask>],
+        ctx: &TaskContext,
+    ) -> Result<()> {
+        let mut desired: HashMap<String, (String, String, &dyn ScheduledTask)> = HashMap::new();
         for task in tasks {
+            let name = task.name().to_string();
             if !task.enabled() {
-                tracing::debug!("task '{}' is disabled, skipping", task.name());
                 continue;
             }
-            match task.create_job(ctx) {
-                Ok(job) => {
-                    if let Err(e) = self.register(task.name(), task.schedule(), job).await {
-                        tracing::warn!("failed to register task '{}': {:#}", task.name(), e);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("failed to create job for '{}': {:#}", task.name(), e);
+            if desired.contains_key(&name) {
+                tracing::warn!("duplicate task '{}' ignored during reconcile", name);
+                continue;
+            }
+            desired.insert(
+                name,
+                (
+                    task.schedule().to_string(),
+                    task.config_fingerprint(),
+                    task.as_ref(),
+                ),
+            );
+        }
+
+        let remove_names: Vec<String> = self
+            .tasks
+            .keys()
+            .filter(|name| !desired.contains_key(*name))
+            .cloned()
+            .collect();
+        for name in remove_names {
+            if let Some(entry) = self.tasks.remove(&name) {
+                if let Err(e) = self.scheduler.remove(&entry.uuid).await {
+                    tracing::warn!("failed to remove task '{}': {}", name, e);
+                } else {
+                    tracing::info!("removed task '{}'", name);
                 }
             }
         }
 
-        tracing::info!("task reload complete: {} active tasks", self.tasks.len());
+        for (name, (schedule, fingerprint, task)) in desired {
+            let unchanged = self.tasks.get(&name).is_some_and(|entry| {
+                entry.enabled
+                    && entry.cron == schedule
+                    && entry.fingerprint == fingerprint
+            });
+            if unchanged {
+                continue;
+            }
+            if let Some(old) = self.tasks.remove(&name) {
+                if let Err(e) = self.scheduler.remove(&old.uuid).await {
+                    tracing::warn!("failed to remove old job for task '{}': {}", name, e);
+                }
+            }
+            match task.create_job(ctx) {
+                Ok(job) => match self
+                    .register_with_fingerprint(&name, &schedule, job, fingerprint)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) => tracing::warn!("failed to register task '{}': {:#}", name, e),
+                },
+                Err(e) => {
+                    tracing::warn!("failed to create job for '{}': {:#}", name, e);
+                }
+            }
+        }
+
+        tracing::info!("task reconcile complete: {} active tasks", self.tasks.len());
         Ok(())
     }
 }
@@ -176,7 +240,16 @@ pub fn normalize_cron(expr: &str) -> String {
 
 pub fn create_all_tasks(config: &omnish_common::config::TasksConfig) -> Vec<Box<dyn ScheduledTask>> {
     let empty = omnish_common::config::ConfigMap::default();
-    let mut tasks: Vec<Box<dyn ScheduledTask>> = vec![
+    for (name, cfg) in config {
+        if cfg.get_string("kind", "") == "agent" {
+            tracing::warn!(
+                "ignoring legacy agent task '{}' in daemon.toml; move it to ~/.omnish/tasks/{}.toml",
+                name,
+                name
+            );
+        }
+    }
+    vec![
         Box::new(crate::house_keeping::HouseKeepingTask::new(config.get("house_keeping").unwrap_or(&empty).clone())),
         Box::new(crate::hourly_summary::HourlySummaryTask::new(config.get("hourly_summary").unwrap_or(&empty).clone())),
         Box::new(crate::daily_notes::DailyNotesTask::new(config.get("daily_notes").unwrap_or(&empty).clone())),
@@ -185,26 +258,17 @@ pub fn create_all_tasks(config: &omnish_common::config::TasksConfig) -> Vec<Box<
         Box::new(crate::plugin_bundle_task::PluginBundleTask::new(config.get("plugin_bundle").unwrap_or(&empty).clone())),
         Box::new(crate::writer_idle::WriterIdleTask::new(config.get("writer_idle").unwrap_or(&empty).clone())),
         Box::new(crate::disconnect_sweep::DisconnectSweepTask::new(config.get("disconnect_sweep").unwrap_or(&empty).clone())),
-    ];
-    // User-defined agent tasks: [tasks.<name>] with kind = "agent".
-    // Built-in task names always win; a colliding kind="agent" entry is
-    // ignored instead of registering two jobs with the same name.
-    let mut extra: Vec<(String, omnish_common::config::ConfigMap)> = config
-        .iter()
-        .filter(|(_, cfg)| cfg.get_string("kind", "") == "agent")
-        .map(|(name, cfg)| (name.clone(), cfg.clone()))
-        .collect();
-    extra.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, cfg) in extra {
-        if tasks.iter().any(|task| task.name() == name) {
-            tracing::warn!(
-                "ignoring agent task '{}': name collides with a built-in task",
-                name
-            );
-            continue;
-        }
-        tasks.push(Box::new(crate::agent_task::AgentTask::new(&name, cfg)));
-    }
+    ]
+}
+
+/// Built-in tasks from daemon.toml plus file-based agent tasks from
+/// `~/.omnish/tasks/<name>.toml`.
+pub fn create_all_tasks_with_files(
+    config: &omnish_common::config::TasksConfig,
+    omnish_dir: &std::path::Path,
+) -> Vec<Box<dyn ScheduledTask>> {
+    let mut tasks = create_all_tasks(config);
+    tasks.extend(crate::agent_task::load_agent_tasks(omnish_dir));
     tasks
 }
 
@@ -240,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_all_tasks_includes_agent_kind_tasks() {
+    fn test_create_all_tasks_ignores_legacy_agent_config() {
         let mut tasks = omnish_common::config::TasksConfig::new();
         let cfg: omnish_common::config::ConfigMap = serde_json::from_value(serde_json::json!({
             "kind": "agent",
@@ -252,10 +316,26 @@ mod tests {
         .unwrap();
         tasks.insert("host_health".to_string(), cfg);
         let all = create_all_tasks(&tasks);
+        assert!(all.iter().all(|task| task.name() != "host_health"));
+    }
+
+    #[test]
+    fn test_create_all_tasks_with_files_loads_agent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::task_store::TaskFileConfig {
+            schedule: "0 * * * *".to_string(),
+            enabled: true,
+            targets: vec!["host-a".to_string()],
+            prompt: "collect status".to_string(),
+            timeout_secs: 600,
+        };
+        crate::task_store::write_task_config(dir.path(), "host_health", cfg).unwrap();
+        let config = omnish_common::config::TasksConfig::new();
+        let all = create_all_tasks_with_files(&config, dir.path());
         let task = all
             .iter()
             .find(|t| t.name() == "host_health")
-            .expect("agent task registered");
+            .expect("agent task registered from file");
         assert_eq!(task.schedule(), "0 0 * * * *");
         assert!(task.enabled());
     }
@@ -277,6 +357,112 @@ mod tests {
             all.iter().filter(|t| t.name() == "house_keeping").count(),
             1
         );
+    }
+
+    struct MockTask {
+        name: &'static str,
+        schedule: String,
+        enabled: bool,
+        fingerprint: String,
+    }
+
+    impl ScheduledTask for MockTask {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn schedule(&self) -> &str {
+            &self.schedule
+        }
+        fn enabled(&self) -> bool {
+            self.enabled
+        }
+        fn create_job(&self, _ctx: &TaskContext) -> Result<Job> {
+            Ok(Job::new_async(self.schedule.as_str(), |_uuid, _lock| {
+                Box::pin(async {})
+            })?)
+        }
+        fn config_fingerprint(&self) -> String {
+            self.fingerprint.clone()
+        }
+        fn defaults() -> HashMap<String, serde_json::Value> {
+            HashMap::new()
+        }
+    }
+
+    fn make_task(name: &'static str, fingerprint: &str, enabled: bool) -> Box<dyn ScheduledTask> {
+        Box::new(MockTask {
+            name,
+            schedule: "0 0 * * * *".to_string(),
+            enabled,
+            fingerprint: fingerprint.to_string(),
+        })
+    }
+
+    fn make_test_ctx(dir: &tempfile::TempDir) -> TaskContext {
+        let session_mgr = Arc::new(SessionManager::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+        ));
+        let conv_mgr = Arc::new(ConversationManager::new(dir.path().join("threads")));
+        let llm_backend = Arc::new(std::sync::RwLock::new(Arc::new(
+            omnish_llm::factory::MultiBackend::from_single(Arc::new(
+                omnish_llm::backend::UnavailableBackend,
+            )),
+        )));
+        let daemon = Arc::new(DaemonContext {
+            omnish_dir: dir.path().to_path_buf(),
+            restart_signal: Arc::new(tokio::sync::Notify::new()),
+            update_cache: Arc::new(UpdateCache::new(dir.path())),
+            plugin_bundler: Arc::new(crate::plugin_bundle::PluginBundler::new(
+                dir.path().join("plugins"),
+            )),
+            push_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        });
+        let daemon_config = Arc::new(std::sync::RwLock::new(
+            omnish_common::config::DaemonConfig::default(),
+        ));
+        TaskContext {
+            session_mgr,
+            conv_mgr,
+            llm_backend,
+            daemon,
+            daemon_config,
+            agent_runtime: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_updates_only_changed_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_test_ctx(&dir);
+        let mut mgr = TaskManager::new().await.unwrap();
+
+        let initial = vec![make_task("a", "a1", true), make_task("b", "b1", true)];
+        mgr.reload(&initial, &ctx).await.unwrap();
+        let a1 = mgr.tasks["a"].uuid;
+        let b1 = mgr.tasks["b"].uuid;
+
+        // Same effective config: no job is re-registered.
+        mgr.reload(&initial, &ctx).await.unwrap();
+        assert_eq!(mgr.tasks["a"].uuid, a1);
+        assert_eq!(mgr.tasks["b"].uuid, b1);
+
+        // Only changed task A is re-registered; B keeps its UUID.
+        let changed = vec![make_task("a", "a2", true), make_task("b", "b1", true)];
+        mgr.reload(&changed, &ctx).await.unwrap();
+        assert_ne!(mgr.tasks["a"].uuid, a1);
+        assert_eq!(mgr.tasks["b"].uuid, b1);
+
+        // Disabling/removing A leaves B untouched.
+        let disabled = vec![make_task("a", "a2", false), make_task("b", "b1", true)];
+        mgr.reload(&disabled, &ctx).await.unwrap();
+        assert!(!mgr.tasks.contains_key("a"));
+        assert_eq!(mgr.tasks["b"].uuid, b1);
+
+        let deleted = vec![make_task("b", "b1", true)];
+        mgr.reload(&deleted, &ctx).await.unwrap();
+        assert_eq!(mgr.tasks.len(), 1);
+        assert_eq!(mgr.tasks["b"].uuid, b1);
     }
 
     #[tokio::test]

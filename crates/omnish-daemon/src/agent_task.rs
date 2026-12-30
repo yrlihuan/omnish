@@ -4,10 +4,11 @@
 use crate::conversation_mgr::{ConversationManager, ThreadUsage};
 use crate::host_registry::{HostAgent, HostRegistry};
 use crate::plugin::{PluginManager, PluginType};
-use crate::task_mgr::{DaemonContext, ScheduledTask, TaskContext};
+use crate::task_mgr::{ScheduledTask, TaskContext};
+use crate::task_store::{run_log_path, TaskFileConfig};
 use crate::tool_registry::ToolRegistry;
 use anyhow::Result;
-use omnish_common::config::{ConfigMap, DaemonConfig};
+use omnish_common::config::DaemonConfig;
 use omnish_llm::backend::{
     CacheHint, CachedText, ContentBlock, LlmBackend, LlmRequest, StopReason, TaggedMessage,
     TriggerType, UseCase,
@@ -17,6 +18,7 @@ use omnish_protocol::message::{AgentToolCall, AgentToolCancel, AgentToolResult, 
 use omnish_transport::rpc_server::PushRegistry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio_cron_scheduler::Job;
@@ -48,6 +50,51 @@ fn timed_out_err() -> anyhow::Error {
     anyhow::Error::new(TaskTimedOut)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TaskCancelled;
+
+impl std::fmt::Display for TaskCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task cancelled")
+    }
+}
+
+impl std::error::Error for TaskCancelled {}
+
+fn cancelled_err() -> anyhow::Error {
+    anyhow::Error::new(TaskCancelled)
+}
+
+#[derive(Default)]
+pub struct TaskCancelToken {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TaskCancelToken {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct PendingAgentToolCall {
     pub conn_id: u64,
     pub sender: tokio::sync::oneshot::Sender<AgentToolResult>,
@@ -63,30 +110,89 @@ pub struct AgentTaskRuntime {
     pub plugin_mgr: Arc<PluginManager>,
     pub pending_tool_calls: PendingAgentToolCalls,
     pub running_tasks: Arc<Mutex<HashSet<String>>>,
+    pub task_cancels: Arc<Mutex<HashMap<String, Arc<TaskCancelToken>>>>,
+    pub task_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
-struct TaskRunLockGuard {
+pub fn is_task_running(runtime: &AgentTaskRuntime, name: &str) -> bool {
+    runtime.running_tasks.lock().unwrap().contains(name)
+}
+
+pub fn request_task_cancel(runtime: &AgentTaskRuntime, name: &str) -> bool {
+    let token = runtime.task_cancels.lock().unwrap().get(name).cloned();
+    if let Some(token) = token {
+        token.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+fn task_op_lock(runtime: &AgentTaskRuntime, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = runtime.task_locks.lock().unwrap();
+    locks
+        .entry(name.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Serialize management operations (compact/reset/delete) against task runs.
+pub fn try_lock_task_operation(
+    runtime: &AgentTaskRuntime,
+    name: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    task_op_lock(runtime, name).try_lock_owned().ok()
+}
+
+/// Atomically claim a task run slot and register its cancel token before
+/// returning. Holding the lease also holds the per-task operation lock.
+pub struct TaskRunLease {
+    op_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     running: Arc<Mutex<HashSet<String>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<TaskCancelToken>>>>,
     name: String,
+    token: Arc<TaskCancelToken>,
 }
 
-impl Drop for TaskRunLockGuard {
+impl TaskRunLease {
+    pub fn cancel_token(&self) -> Arc<TaskCancelToken> {
+        Arc::clone(&self.token)
+    }
+}
+
+impl Drop for TaskRunLease {
     fn drop(&mut self) {
         if let Ok(mut set) = self.running.lock() {
             set.remove(&self.name);
         }
+        {
+            let mut map = self.cancels.lock().unwrap();
+            if map
+                .get(&self.name)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+            {
+                map.remove(&self.name);
+            }
+        }
+        let _ = self.op_guard.take();
     }
 }
 
-fn acquire_task_run(runtime: &AgentTaskRuntime, name: &str) -> Option<TaskRunLockGuard> {
-    let mut set = runtime.running_tasks.lock().unwrap();
-    if set.contains(name) {
-        return None;
-    }
-    set.insert(name.to_string());
-    Some(TaskRunLockGuard {
+pub fn try_acquire_task_run(runtime: &AgentTaskRuntime, name: &str) -> Option<TaskRunLease> {
+    let op_guard = task_op_lock(runtime, name).try_lock_owned().ok()?;
+    let token = Arc::new(TaskCancelToken::default());
+    runtime
+        .task_cancels
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), Arc::clone(&token));
+    runtime.running_tasks.lock().unwrap().insert(name.to_string());
+    Some(TaskRunLease {
+        op_guard: Some(op_guard),
         running: runtime.running_tasks.clone(),
+        cancels: runtime.task_cancels.clone(),
         name: name.to_string(),
+        token,
     })
 }
 
@@ -94,13 +200,13 @@ pub struct AgentTask {
     name: String,
     schedule: String,
     enabled: bool,
-    config: ConfigMap,
+    config: TaskFileConfig,
 }
 
 impl AgentTask {
-    pub fn new(name: &str, config: ConfigMap) -> Self {
-        let schedule = crate::task_mgr::normalize_cron(&config.get_string("schedule", ""));
-        let enabled = config.get_bool("enabled", true);
+    pub fn new(name: &str, config: TaskFileConfig) -> Self {
+        let schedule = crate::task_mgr::normalize_cron(config.schedule.trim());
+        let enabled = config.enabled;
         Self {
             name: name.to_string(),
             schedule,
@@ -108,16 +214,17 @@ impl AgentTask {
             config,
         }
     }
+}
 
-    fn targets(&self) -> Vec<String> {
-        let mut targets = self.config.get_string_array("targets");
-        if targets.is_empty() {
-            if let Some(target) = self.config.get_opt_string("target") {
-                targets.push(target);
-            }
-        }
-        targets
+pub fn load_agent_tasks(omnish_dir: &Path) -> Vec<Box<dyn ScheduledTask>> {
+    let (configs, errors) = crate::task_store::load_task_files(omnish_dir);
+    for (name, error) in errors {
+        tracing::warn!("skipping invalid task file '{}': {}", name, error);
     }
+    configs
+        .into_iter()
+        .map(|(name, config)| Box::new(AgentTask::new(&name, config)) as Box<dyn ScheduledTask>)
+        .collect()
 }
 
 impl ScheduledTask for AgentTask {
@@ -133,64 +240,118 @@ impl ScheduledTask for AgentTask {
         self.enabled
     }
 
+    fn config_fingerprint(&self) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "enabled": self.enabled,
+            "schedule": self.schedule,
+            "targets": self.config.targets,
+            "prompt": self.config.prompt,
+            "timeout_secs": self.config.timeout_secs,
+        }))
+        .unwrap_or_default()
+    }
+
     fn defaults() -> HashMap<String, serde_json::Value> {
         HashMap::new()
     }
 
     fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
         let name = self.name.clone();
-        let prompt = self.config.get_string("prompt", "");
-        let targets = self.targets();
-        let timeout_secs = self.config.get_u64("timeout_secs", 600);
+        let config = self.config.clone();
         let schedule = self.schedule.clone();
-        let conv_mgr = ctx.conv_mgr.clone();
-        let llm_holder = ctx.llm_backend.clone();
-        let daemon_config = ctx.daemon_config.clone();
-        let daemon = ctx.daemon.clone();
-        let runtime = ctx.agent_runtime.clone();
+        let ctx = ctx.clone();
 
         Ok(Job::new_async_tz(
             schedule.as_str(),
             chrono::Local,
             move |_uuid, _lock| {
                 let name = name.clone();
-                let prompt = prompt.clone();
-                let targets = targets.clone();
-                let conv_mgr = conv_mgr.clone();
-                let llm_holder = llm_holder.clone();
-                let daemon_config = daemon_config.clone();
-                let daemon = daemon.clone();
-                let runtime = runtime.clone();
+                let config = config.clone();
+                let ctx = ctx.clone();
                 Box::pin(async move {
-                    let Some(runtime) = runtime else {
-                        tracing::error!("agent task '{}': agent runtime unavailable", name);
-                        return;
-                    };
-                    match run_agent_task(
-                        &name,
-                        &prompt,
-                        &targets,
-                        &conv_mgr,
-                        &llm_holder,
-                        &daemon_config,
-                        &daemon,
-                        &runtime,
-                        timeout_secs,
-                    )
-                    .await
-                    {
+                    match run_agent_task_from_ctx(&ctx, &name, &config, None).await {
                         Ok(TaskEnd::Completed) => {}
-                        Ok(end) => tracing::warn!(
-                            "agent task '{}' ended incomplete: {:?}",
-                            name,
-                            end
-                        ),
+                        Ok(end) => {
+                            tracing::warn!("agent task '{}' ended incomplete: {:?}", name, end)
+                        }
                         Err(e) => tracing::warn!("agent task '{}' failed: {:#}", name, e),
                     }
                 })
             },
         )?)
     }
+}
+
+async fn run_agent_task_from_ctx_with_lease(
+    ctx: &TaskContext,
+    task_name: &str,
+    config: &TaskFileConfig,
+    run_id: Option<String>,
+    lease: TaskRunLease,
+) -> Result<TaskEnd> {
+    let Some(runtime) = ctx.agent_runtime.as_ref() else {
+        anyhow::bail!("agent runtime unavailable");
+    };
+    run_agent_task(
+        task_name,
+        &config.prompt,
+        &config.targets,
+        &ctx.conv_mgr,
+        &ctx.llm_backend,
+        &ctx.daemon_config,
+        &ctx.daemon,
+        runtime,
+        config.timeout_secs,
+        run_id,
+        lease,
+    )
+    .await
+}
+
+async fn run_agent_task_from_ctx(
+    ctx: &TaskContext,
+    task_name: &str,
+    config: &TaskFileConfig,
+    run_id: Option<String>,
+) -> Result<TaskEnd> {
+    let Some(runtime) = ctx.agent_runtime.as_ref() else {
+        anyhow::bail!("agent runtime unavailable");
+    };
+    let Some(lease) = try_acquire_task_run(runtime, task_name) else {
+        tracing::info!("agent task '{}' is already running; skipping tick", task_name);
+        return Ok(TaskEnd::Completed);
+    };
+    run_agent_task_from_ctx_with_lease(ctx, task_name, config, run_id, lease).await
+}
+
+/// Trigger a task file run manually using an already-acquired run lease and
+/// an explicit run_id.
+pub async fn run_task_now(
+    ctx: &TaskContext,
+    task_name: &str,
+    config: &TaskFileConfig,
+    run_id: &str,
+    lease: TaskRunLease,
+) -> Result<TaskEnd> {
+    run_agent_task_from_ctx_with_lease(
+        ctx,
+        task_name,
+        config,
+        Some(run_id.to_string()),
+        lease,
+    )
+    .await
+}
+
+/// Compact a task session on demand (used by `/tasks session <name> compact`).
+pub async fn compact_task_session(
+    conv_mgr: &ConversationManager,
+    backend: Arc<dyn LlmBackend>,
+    thread_id: &str,
+    language: &str,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    compact_task_thread(conv_mgr, &backend, thread_id, language, false, deadline, None).await
 }
 
 fn now_ms() -> u64 {
@@ -474,12 +635,10 @@ fn store_usage(
 
 fn append_run_log(omnish_dir: &Path, task_name: &str, entry: &serde_json::Value) {
     use std::io::Write;
-    let dir = omnish_dir.join("logs").join("tasks");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!(
-        "{}.jsonl",
-        omnish_common::config::task_workspace_name(task_name)
-    ));
+    let path = run_log_path(omnish_dir, task_name);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -527,20 +686,17 @@ async fn run_agent_task(
     conv_mgr: &Arc<ConversationManager>,
     llm_holder: &SharedLlmBackend,
     daemon_config: &Arc<RwLock<DaemonConfig>>,
-    daemon: &Arc<DaemonContext>,
+    daemon: &Arc<crate::task_mgr::DaemonContext>,
     runtime: &AgentTaskRuntime,
     timeout_secs: u64,
+    run_id: Option<String>,
+    lease: TaskRunLease,
 ) -> Result<TaskEnd> {
-    let _guard = match acquire_task_run(runtime, task_name) {
-        Some(g) => g,
-        None => {
-            tracing::info!("agent task '{}' is already running; skipping tick", task_name);
-            return Ok(TaskEnd::Completed);
-        }
-    };
+    let cancel_token = lease.cancel_token();
+    let _lease = lease;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-    let run_id = Uuid::new_v4().to_string();
+    let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let started_at = chrono::Local::now().to_rfc3339();
     let thread_id = conv_mgr.find_or_create_task_thread(task_name);
     let base_prompt = load_task_chat_prompt(&daemon.omnish_dir);
@@ -624,10 +780,18 @@ async fn run_agent_task(
                 &language,
                 false,
                 deadline,
+                Some(&cancel_token),
             )
             .await
             {
-                if e.downcast_ref::<TaskTimedOut>().is_some() {
+                let timed_out = e.downcast_ref::<TaskTimedOut>().is_some();
+                let cancelled = e.downcast_ref::<TaskCancelled>().is_some();
+                if timed_out || cancelled {
+                    let (status, stop_reason) = if timed_out {
+                        ("timeout", "timeout")
+                    } else {
+                        ("cancelled", "cancelled")
+                    };
                     append_run_log(
                         &daemon.omnish_dir,
                         task_name,
@@ -638,8 +802,8 @@ async fn run_agent_task(
                             "started_at": started_at,
                             "ended_at": chrono::Local::now().to_rfc3339(),
                             "iterations": 0,
-                            "status": "timeout",
-                            "stop_reason": "timeout",
+                            "status": status,
+                            "stop_reason": stop_reason,
                             "error": format!("{:#}", e),
                         }),
                     );
@@ -648,6 +812,25 @@ async fn run_agent_task(
                 tracing::warn!("agent task '{}' pre-run compaction failed: {:#}", task_name, e);
             }
         }
+    }
+
+    if cancel_token.is_cancelled() {
+        append_run_log(
+            &daemon.omnish_dir,
+            task_name,
+            &serde_json::json!({
+                "run_id": run_id,
+                "task": task_name,
+                "thread_id": thread_id,
+                "started_at": started_at,
+                "ended_at": chrono::Local::now().to_rfc3339(),
+                "iterations": 0,
+                "status": "cancelled",
+                "stop_reason": "cancelled",
+                "error": "task cancelled",
+            }),
+        );
+        return Err(cancelled_err());
     }
 
     let trigger = format!(
@@ -691,6 +874,9 @@ async fn run_agent_task(
         let mut end = TaskEnd::MaxIterations;
         for iteration in 0..MAX_TASK_ITERATIONS {
             iterations = iteration + 1;
+            if cancel_token.is_cancelled() {
+                return Err(cancelled_err());
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(timed_out_err());
             }
@@ -709,12 +895,14 @@ async fn run_agent_task(
                 tools: tools.clone(),
                 extra_messages: extra_messages.clone(),
             };
-            let response = tokio::time::timeout_at(
-                deadline,
-                crate::llm_pool::complete(backend.as_ref(), &req),
-            )
-            .await
-            .map_err(|_| timed_out_err())??;
+            let response = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(cancelled_err()),
+                res = tokio::time::timeout_at(
+                    deadline,
+                    crate::llm_pool::complete(backend.as_ref(), &req),
+                ) => res.map_err(|_| timed_out_err())??,
+            };
             if let Some(usage) = &response.usage {
                 store_usage(conv_mgr, &thread_id, usage, &response.model);
                 last_usage = Some(usage.clone());
@@ -755,6 +943,9 @@ async fn run_agent_task(
 
             let mut result_blocks = Vec::new();
             for tc in tool_calls {
+                if cancel_token.is_cancelled() {
+                    return Err(cancelled_err());
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(timed_out_err());
                 }
@@ -770,6 +961,7 @@ async fn run_agent_task(
                     daemon,
                     runtime,
                     deadline,
+                    &cancel_token,
                 )
                 .await;
                 result_blocks.push(serde_json::json!({
@@ -786,6 +978,9 @@ async fn run_agent_task(
             conv_mgr.append_messages(&thread_id, std::slice::from_ref(&tool_msg));
             extra_messages.push(TaggedMessage::new(tool_msg, CacheHint::None));
 
+            if cancel_token.is_cancelled() {
+                return Err(cancelled_err());
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(timed_out_err());
             }
@@ -813,6 +1008,7 @@ async fn run_agent_task(
                             &language,
                             true,
                             deadline,
+                            Some(&cancel_token),
                         )
                         .await
                         {
@@ -825,7 +1021,9 @@ async fn run_agent_task(
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                if e.downcast_ref::<TaskTimedOut>().is_some() {
+                                if e.downcast_ref::<TaskTimedOut>().is_some()
+                                    || e.downcast_ref::<TaskCancelled>().is_some()
+                                {
                                     return Err(e);
                                 }
                                 tracing::warn!(
@@ -858,6 +1056,11 @@ async fn run_agent_task(
         Err(e) if e.downcast_ref::<TaskTimedOut>().is_some() => (
             "timeout",
             Some("timeout"),
+            Some(format!("{:#}", e)),
+        ),
+        Err(e) if e.downcast_ref::<TaskCancelled>().is_some() => (
+            "cancelled",
+            Some("cancelled"),
             Some(format!("{:#}", e)),
         ),
         Err(e) => ("error", None, Some(format!("{:#}", e))),
@@ -894,6 +1097,7 @@ async fn compact_task_thread(
     language: &str,
     mid_turn: bool,
     deadline: tokio::time::Instant,
+    cancel: Option<&TaskCancelToken>,
 ) -> Result<bool> {
     let (window, total) = match conv_mgr.snapshot_for_compact(thread_id) {
         Some(v) => v,
@@ -921,12 +1125,22 @@ async fn compact_task_thread(
         tools: vec![],
         extra_messages: vec![],
     };
-    let response = tokio::time::timeout_at(
-        deadline,
-        crate::llm_pool::complete(backend.as_ref(), &req),
-    )
-    .await
-    .map_err(|_| timed_out_err())??;
+    let response = match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_err()),
+            res = tokio::time::timeout_at(
+                deadline,
+                crate::llm_pool::complete(backend.as_ref(), &req),
+            ) => res.map_err(|_| timed_out_err())??,
+        },
+        None => tokio::time::timeout_at(
+            deadline,
+            crate::llm_pool::complete(backend.as_ref(), &req),
+        )
+        .await
+        .map_err(|_| timed_out_err())??,
+    };
     if !response.tool_calls().is_empty() {
         return Ok(false);
     }
@@ -964,10 +1178,14 @@ async fn execute_task_tool(
     resolved_targets: &[ResolvedTarget],
     conv_mgr: &ConversationManager,
     daemon_config: &Arc<RwLock<DaemonConfig>>,
-    daemon: &Arc<DaemonContext>,
+    daemon: &Arc<crate::task_mgr::DaemonContext>,
     runtime: &AgentTaskRuntime,
     deadline: tokio::time::Instant,
+    cancel: &TaskCancelToken,
 ) -> (String, bool) {
+    if cancel.is_cancelled() {
+        return ("Task cancelled".to_string(), true);
+    }
     let plugin_type = runtime.tool_registry.plugin_type(&tc.name);
     match plugin_type {
         Some(PluginType::ClientTool) => {
@@ -1003,6 +1221,7 @@ async fn execute_task_tool(
                 resolved_targets,
                 call,
                 deadline,
+                cancel,
             )
             .await;
             (result.content, result.is_error)
@@ -1027,6 +1246,7 @@ async fn execute_task_tool(
                 proxy.as_deref(),
                 no_proxy.as_deref(),
                 deadline,
+                Some(cancel),
             )
             .await;
             (result.content, result.is_error)
@@ -1044,6 +1264,7 @@ async fn call_agent_tool(
     resolved_targets: &[ResolvedTarget],
     mut call: AgentToolCall,
     deadline: tokio::time::Instant,
+    cancel_token: &TaskCancelToken,
 ) -> AgentToolResult {
     let request_id = call.request_id.clone();
     let error_result = |msg: String| AgentToolResult {
@@ -1054,6 +1275,9 @@ async fn call_agent_tool(
         is_error: true,
         needs_summarization: false,
     };
+    if cancel_token.is_cancelled() {
+        return error_result("Task cancelled before tool dispatch".to_string());
+    }
     let Some(target) = resolved_targets.iter().find(|t| t.selector == call.host) else {
         return error_result(format!(
             "Host '{}' is not a configured target for this task",
@@ -1113,16 +1337,35 @@ async fn call_agent_tool(
                 sender: result_tx,
             },
         );
-    let permit = match tokio::time::timeout_at(deadline, tx.reserve()).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => {
+    enum PermitOutcome<'a> {
+        Permit(tokio::sync::mpsc::Permit<'a, Message>),
+        Cancelled,
+        Closed,
+        TimedOut,
+    }
+    let permit_outcome = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => PermitOutcome::Cancelled,
+        res = tokio::time::timeout_at(deadline, tx.reserve()) => match res {
+            Ok(Ok(permit)) => PermitOutcome::Permit(permit),
+            Ok(Err(_)) => PermitOutcome::Closed,
+            Err(_) => PermitOutcome::TimedOut,
+        },
+    };
+    let permit = match permit_outcome {
+        PermitOutcome::Permit(permit) => permit,
+        PermitOutcome::Cancelled => {
+            runtime.pending_tool_calls.lock().await.remove(&request_id);
+            return error_result("Task cancelled while waiting to dispatch tool".to_string());
+        }
+        PermitOutcome::Closed => {
             runtime.pending_tool_calls.lock().await.remove(&request_id);
             return error_result(format!(
                 "Agent push channel for '{}' closed before dispatch",
                 call.host
             ));
         }
-        Err(_) => {
+        PermitOutcome::TimedOut => {
             runtime.pending_tool_calls.lock().await.remove(&request_id);
             return error_result(format!(
                 "Timed out waiting for agent push queue to '{}'",
@@ -1143,8 +1386,21 @@ async fn call_agent_tool(
     }
     call.timeout_ms = remaining_ms.min(u64::MAX as u128) as u64;
     permit.send(Message::AgentToolCall(call.clone()));
-    match tokio::time::timeout_at(deadline, &mut result_rx).await {
-        Ok(Ok(result)) => {
+    enum WaitOutcome {
+        Done(Result<AgentToolResult, tokio::sync::oneshot::error::RecvError>),
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => WaitOutcome::Cancelled,
+        res = tokio::time::timeout_at(deadline, &mut result_rx) => match res {
+            Ok(done) => WaitOutcome::Done(done),
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    };
+    match outcome {
+        WaitOutcome::Done(Ok(result)) => {
             runtime.pending_tool_calls.lock().await.remove(&request_id);
             if result.request_id != request_id {
                 error_result(format!(
@@ -1155,59 +1411,108 @@ async fn call_agent_tool(
                 result
             }
         }
-        Ok(Err(_)) => {
+        WaitOutcome::Done(Err(_)) => {
             runtime.pending_tool_calls.lock().await.remove(&request_id);
             error_result("Agent tool result channel closed".to_string())
         }
-        Err(_) => {
-            let cancel_deadline = tokio::time::Instant::now() + CANCEL_GRACE;
-            let cancel = Message::AgentToolCancel(AgentToolCancel {
-                request_id: request_id.clone(),
-                thread_id: call.thread_id.clone(),
-                call_id: call.call_id.clone(),
-            });
-            match tokio::time::timeout_at(cancel_deadline, tx.reserve()).await {
-                Ok(Ok(permit)) => permit.send(cancel),
-                Ok(Err(_)) => {
-                    runtime.pending_tool_calls.lock().await.remove(&request_id);
-                    return error_result(format!(
-                        "Agent tool '{}' timed out on '{}' and the agent connection is gone",
-                        call.tool_name, call.host
-                    ));
-                }
-                Err(_) => {
-                    runtime.pending_tool_calls.lock().await.remove(&request_id);
-                    return error_result(format!(
-                        "Agent tool '{}' timed out on '{}' and cancellation could not be queued",
-                        call.tool_name, call.host
-                    ));
-                }
-            }
-            match tokio::time::timeout_at(cancel_deadline, &mut result_rx).await {
-                Ok(Ok(_result)) => {
-                    runtime.pending_tool_calls.lock().await.remove(&request_id);
-                    error_result(format!(
-                        "Agent tool '{}' timed out on '{}' and was cancelled",
-                        call.tool_name, call.host
-                    ))
-                }
-                Ok(Err(_)) => {
-                    runtime.pending_tool_calls.lock().await.remove(&request_id);
-                    error_result(format!(
-                        "Agent tool '{}' timed out on '{}' and result channel closed",
-                        call.tool_name, call.host
-                    ))
-                }
-                Err(_) => {
-                    runtime.pending_tool_calls.lock().await.remove(&request_id);
-                    error_result(format!(
-                        "Agent tool '{}' timed out on '{}' and cancellation was not acknowledged",
-                        call.tool_name, call.host
-                    ))
-                }
-            }
+        WaitOutcome::TimedOut => {
+            abort_agent_tool_call(
+                runtime,
+                &tx,
+                &request_id,
+                &call,
+                &mut result_rx,
+                "timed out",
+            )
+            .await
+        }
+        WaitOutcome::Cancelled => {
+            abort_agent_tool_call(
+                runtime,
+                &tx,
+                &request_id,
+                &call,
+                &mut result_rx,
+                "was cancelled",
+            )
+            .await
         }
     }
+}
+
+async fn abort_agent_tool_call(
+    runtime: &AgentTaskRuntime,
+    tx: &tokio::sync::mpsc::Sender<Message>,
+    request_id: &str,
+    call: &AgentToolCall,
+    result_rx: &mut tokio::sync::oneshot::Receiver<AgentToolResult>,
+    reason: &str,
+) -> AgentToolResult {
+    let error_result = |msg: String| AgentToolResult {
+        request_id: request_id.to_string(),
+        call_id: call.call_id.clone(),
+        thread_id: call.thread_id.clone(),
+        content: msg,
+        is_error: true,
+        needs_summarization: false,
+    };
+    let cancel_deadline = tokio::time::Instant::now() + CANCEL_GRACE;
+    let cancel = Message::AgentToolCancel(AgentToolCancel {
+        request_id: request_id.to_string(),
+        thread_id: call.thread_id.clone(),
+        call_id: call.call_id.clone(),
+    });
+    match tokio::time::timeout_at(cancel_deadline, tx.reserve()).await {
+        Ok(Ok(permit)) => permit.send(cancel),
+        Ok(Err(_)) => {
+            runtime.pending_tool_calls.lock().await.remove(request_id);
+            return error_result(format!(
+                "Agent tool '{}' {} on '{}' and the agent connection is gone",
+                call.tool_name, reason, call.host
+            ));
+        }
+        Err(_) => {
+            runtime.pending_tool_calls.lock().await.remove(request_id);
+            return error_result(format!(
+                "Agent tool '{}' {} on '{}' and cancellation could not be queued",
+                call.tool_name, reason, call.host
+            ));
+        }
+    }
+    match tokio::time::timeout_at(cancel_deadline, result_rx).await {
+        Ok(Ok(_result)) => {
+            runtime.pending_tool_calls.lock().await.remove(request_id);
+            error_result(format!(
+                "Agent tool '{}' {} on '{}' and was cancelled",
+                call.tool_name, reason, call.host
+            ))
+        }
+        Ok(Err(_)) => {
+            runtime.pending_tool_calls.lock().await.remove(request_id);
+            error_result(format!(
+                "Agent tool '{}' {} on '{}' and result channel closed",
+                call.tool_name, reason, call.host
+            ))
+        }
+        Err(_) => {
+            runtime.pending_tool_calls.lock().await.remove(request_id);
+            error_result(format!(
+                "Agent tool '{}' {} on '{}' and cancellation was not acknowledged",
+                call.tool_name, reason, call.host
+            ))
+        }
+    }
+}
+
+fn kill_plugin_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 async fn execute_daemon_plugin(
@@ -1217,14 +1522,30 @@ async fn execute_daemon_plugin(
     proxy: Option<&str>,
     no_proxy: Option<&str>,
     deadline: tokio::time::Instant,
+    cancel: Option<&TaskCancelToken>,
 ) -> (omnish_llm::tool::ToolResult, bool) {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let error_result = |content: String| {
+        (
+            omnish_llm::tool::ToolResult {
+                tool_use_id: String::new(),
+                content,
+                is_error: true,
+            },
+            false,
+        )
+    };
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return error_result(format!("Plugin '{}' cancelled", tool_name));
+    }
     let request = serde_json::json!({ "name": tool_name, "input": input });
     let mut cmd = tokio::process::Command::new(executable);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(proxy_url) = proxy {
         cmd.env("HTTP_PROXY", proxy_url)
             .env("HTTPS_PROXY", proxy_url)
@@ -1238,37 +1559,77 @@ async fn execute_daemon_plugin(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return (
-                omnish_llm::tool::ToolResult {
-                    tool_use_id: String::new(),
-                    content: format!("Failed to spawn plugin '{}': {}", executable.display(), e),
-                    is_error: true,
-                },
-                false,
-            )
+            return error_result(format!(
+                "Failed to spawn plugin '{}': {}",
+                executable.display(),
+                e
+            ))
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let data = serde_json::to_string(&request).unwrap();
-        let _ = stdin.write_all(data.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-        drop(stdin);
+    let pid = child.id();
+    let stdin_data = serde_json::to_string(&request).unwrap();
+    let mut task = tokio::spawn(async move {
+        let stdout_task = child.stdout.take().map(|mut stdout| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf).await;
+                buf
+            })
+        });
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf).await;
+                buf
+            })
+        });
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_data.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            drop(stdin);
+        }
+        let status = child.wait().await?;
+        let stdout = match stdout_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let stderr = match stderr_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    });
+
+    type PluginTaskResult =
+        Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>;
+    enum PluginWait {
+        Done(Result<PluginTaskResult, tokio::task::JoinError>),
+        TimedOut,
+        Cancelled,
     }
-    match tokio::time::timeout_at(deadline, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            if !output.status.success() {
-                return (
-                    omnish_llm::tool::ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!(
-                            "Plugin exited with {}: {}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        ),
-                        is_error: true,
-                    },
-                    false,
-                );
+    let wait = match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PluginWait::Cancelled,
+            res = tokio::time::timeout_at(deadline, &mut task) => match res {
+                Ok(joined) => PluginWait::Done(joined),
+                Err(_) => PluginWait::TimedOut,
+            },
+        },
+        None => match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(joined) => PluginWait::Done(joined),
+            Err(_) => PluginWait::TimedOut,
+        },
+    };
+
+    match wait {
+        PluginWait::Done(Ok(Ok((status, stdout, stderr)))) => {
+            if !status.success() {
+                return error_result(format!(
+                    "Plugin exited with {}: {}",
+                    status,
+                    String::from_utf8_lossy(&stderr).trim()
+                ));
             }
             #[derive(serde::Deserialize)]
             struct PluginResponse {
@@ -1279,7 +1640,7 @@ async fn execute_daemon_plugin(
                 needs_summarization: bool,
             }
             match serde_json::from_str::<PluginResponse>(
-                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&stdout).trim(),
             ) {
                 Ok(resp) => (
                     omnish_llm::tool::ToolResult {
@@ -1289,32 +1650,23 @@ async fn execute_daemon_plugin(
                     },
                     resp.needs_summarization,
                 ),
-                Err(e) => (
-                    omnish_llm::tool::ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!("Invalid plugin response: {e}"),
-                        is_error: true,
-                    },
-                    false,
-                ),
+                Err(e) => error_result(format!("Invalid plugin response: {e}")),
             }
         }
-        Ok(Err(e)) => (
-            omnish_llm::tool::ToolResult {
-                tool_use_id: String::new(),
-                content: format!("Plugin I/O error: {e}"),
-                is_error: true,
-            },
-            false,
-        ),
-        Err(_) => (
-            omnish_llm::tool::ToolResult {
-                tool_use_id: String::new(),
-                content: format!("Plugin '{}' timed out", tool_name),
-                is_error: true,
-            },
-            false,
-        ),
+        PluginWait::Done(Ok(Err(e))) => error_result(format!("Plugin I/O error: {e}")),
+        PluginWait::Done(Err(e)) => error_result(format!("Plugin task failed: {e}")),
+        PluginWait::TimedOut => {
+            kill_plugin_process_group(pid);
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+            task.abort();
+            error_result(format!("Plugin '{}' timed out", tool_name))
+        }
+        PluginWait::Cancelled => {
+            kill_plugin_process_group(pid);
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+            task.abort();
+            error_result(format!("Plugin '{}' cancelled", tool_name))
+        }
     }
 }
 
@@ -1393,6 +1745,24 @@ mod tests {
         );
         let resolved = resolve_targets(&agents, &["other@mbprom4hf-3".to_string()]).unwrap();
         assert!(find_resolved_agent(&agents, &resolved[0]).is_none());
+    }
+
+    #[test]
+    fn agent_task_fingerprint_preserves_target_boundaries() {
+        let base = TaskFileConfig {
+            schedule: "0 * * * *".to_string(),
+            enabled: true,
+            targets: vec!["test@host".to_string(), "test@second".to_string()],
+            prompt: "p".to_string(),
+            timeout_secs: 600,
+        };
+        let merged = TaskFileConfig {
+            targets: vec!["test@host,test@second".to_string()],
+            ..base.clone()
+        };
+        let a = AgentTask::new("demo", base);
+        let b = AgentTask::new("demo", merged);
+        assert_ne!(a.config_fingerprint(), b.config_fingerprint());
     }
 
     #[test]

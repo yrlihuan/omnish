@@ -83,6 +83,11 @@ pub struct PluginManager {
     /// each call adds a `(path, sender)` entry, so repeated registration
     /// would slowly grow the watcher's list without bound.
     watched_subdirs: Mutex<HashSet<PathBuf>>,
+    /// Wakes the plugin watch loop when any plugin subdirectory changes.
+    subdir_notify: Arc<tokio::sync::Notify>,
+    /// Fallback storage for subdir receivers when rescan runs without a
+    /// Tokio runtime (tests).
+    subdir_receivers: Mutex<Vec<tokio::sync::watch::Receiver<()>>>,
 }
 
 #[derive(Deserialize)]
@@ -392,6 +397,8 @@ impl PluginManager {
             }),
             plugins_config: RwLock::new(plugins_config.clone()),
             watched_subdirs: Mutex::new(HashSet::new()),
+            subdir_notify: Arc::new(tokio::sync::Notify::new()),
+            subdir_receivers: Mutex::new(Vec::new()),
         };
         mgr.reload_overrides();
         mgr
@@ -438,16 +445,27 @@ impl PluginManager {
             }
         };
 
+        let mut new_watches = Vec::new();
         if let Some(fw) = file_watcher {
             let mut seen = self.watched_subdirs.lock().unwrap();
             for name in &on_disk {
                 let p = self.plugins_dir.join(name);
                 if seen.insert(p.clone()) {
-                    // Drop the returned receiver: FileWatcher dispatches any
-                    // event to every registered directory sender, so the main
-                    // plugins_dir subscriber will still wake on inner events.
-                    let _ = fw.watch(p);
+                    new_watches.push(fw.watch(p));
                 }
+            }
+        }
+        for mut rx in new_watches {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let notify = Arc::clone(&self.subdir_notify);
+                handle.spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        notify.notify_one();
+                        let _ = rx.borrow_and_update();
+                    }
+                });
+            } else {
+                self.subdir_receivers.lock().unwrap().push(rx);
             }
         }
 
@@ -773,7 +791,15 @@ impl PluginManager {
         file_watcher: std::sync::Arc<crate::file_watcher::FileWatcher>,
     ) {
         tracing::info!("watching plugin overrides via shared file watcher: {}", self.plugins_dir.display());
-        while rx.changed().await.is_ok() {
+        loop {
+            tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = self.subdir_notify.notified() => {}
+            }
             // Debounce: wait for rapid inotify events to settle
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             // Drain events accumulated during debounce

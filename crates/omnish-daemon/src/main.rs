@@ -246,6 +246,8 @@ async fn async_main() -> Result<i32> {
         plugin_mgr: Arc::clone(&plugin_mgr),
         pending_tool_calls: Arc::clone(&pending_agent_tool_calls),
         running_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        task_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        task_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
 
     let daemon_ctx = Arc::new(omnish_daemon::task_mgr::DaemonContext {
@@ -378,38 +380,57 @@ async fn async_main() -> Result<i32> {
         agent_runtime: Some(agent_runtime),
     };
 
+    let tasks_dir = omnish_dir.join("tasks");
+    std::fs::create_dir_all(&tasks_dir)?;
+    let tasks_file_rx = file_watcher.watch(tasks_dir);
+
     let mut task_mgr = omnish_daemon::task_mgr::TaskManager::new().await?;
-    let all_tasks = omnish_daemon::task_mgr::create_all_tasks(&config.tasks);
-    for task in &all_tasks {
-        if !task.enabled() {
-            continue;
-        }
-        let job = match task.create_job(&task_ctx) {
-            Ok(job) => job,
-            Err(e) => {
-                tracing::warn!("failed to create job for task '{}': {:#}", task.name(), e);
-                continue;
-            }
-        };
-        if let Err(e) = task_mgr.register(task.name(), task.schedule(), job).await {
-            tracing::warn!("failed to register task '{}': {:#}", task.name(), e);
-        }
+    let all_tasks =
+        omnish_daemon::task_mgr::create_all_tasks_with_files(&config.tasks, &omnish_dir);
+    if let Err(e) = task_mgr.reload(&all_tasks, &task_ctx).await {
+        tracing::warn!("initial task registration failed: {:#}", e);
     }
     task_mgr.start().await?;
     let task_mgr = Arc::new(tokio::sync::Mutex::new(task_mgr));
 
-    // Hot-reload tasks on config change
+    // Hot-reload built-in tasks on daemon.toml change
     {
         let tasks_rx = config_watcher.subscribe(config_watcher::ConfigSection::Tasks);
         let tm = Arc::clone(&task_mgr);
+        let tctx = task_ctx.clone();
+        let od = omnish_dir.clone();
         tokio::spawn(async move {
             let mut rx = tasks_rx;
             while rx.changed().await.is_ok() {
                 let config = rx.borrow_and_update().clone();
-                let all_tasks = omnish_daemon::task_mgr::create_all_tasks(&config.tasks);
+                let all_tasks = omnish_daemon::task_mgr::create_all_tasks_with_files(
+                    &config.tasks,
+                    &od,
+                );
                 let mut mgr = tm.lock().await;
-                if let Err(e) = mgr.reload(&all_tasks, &task_ctx).await {
+                if let Err(e) = mgr.reload(&all_tasks, &tctx).await {
                     tracing::warn!("task reload failed: {}", e);
+                }
+            }
+        });
+    }
+
+    // Hot-reload agent tasks on ~/.omnish/tasks/*.toml change
+    {
+        let tm = Arc::clone(&task_mgr);
+        let tctx = task_ctx.clone();
+        tokio::spawn(async move {
+            let mut rx = tasks_file_rx;
+            while rx.changed().await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let config = tctx.daemon_config.read().unwrap().clone();
+                let all_tasks = omnish_daemon::task_mgr::create_all_tasks_with_files(
+                    &config.tasks,
+                    &tctx.daemon.omnish_dir,
+                );
+                let mut mgr = tm.lock().await;
+                if let Err(e) = mgr.reload(&all_tasks, &tctx).await {
+                    tracing::warn!("task file reload failed: {}", e);
                 }
             }
         });
@@ -425,7 +446,7 @@ async fn async_main() -> Result<i32> {
         let _ = formatter_mgr.register_external(&name, path).await;
     }
     let formatter_mgr = Arc::new(formatter_mgr);
-    let server = DaemonServer::new(session_mgr, llm_backend, task_mgr, conv_mgr, plugin_mgr.clone(), tool_registry.clone(), server_opts, formatter_mgr, Arc::clone(&update_cache), Arc::clone(&plugin_bundler), push_registry, host_registry, pending_agent_tool_calls);
+    let server = DaemonServer::new(session_mgr, llm_backend, task_mgr, task_ctx.clone(), conv_mgr, plugin_mgr.clone(), tool_registry.clone(), server_opts, formatter_mgr, Arc::clone(&update_cache), Arc::clone(&plugin_bundler), push_registry, host_registry, pending_agent_tool_calls);
 
     // Push client-relevant config changes to all connected clients via push_registry.
     // Only watches [client] section; sandbox settings are now client-local.

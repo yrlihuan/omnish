@@ -10,10 +10,50 @@ pub struct FileWatcher {
     inotify: nix::sys::inotify::Inotify,
 }
 
+struct WatchEntry {
+    path: PathBuf,
+    sender: watch::Sender<()>,
+    #[cfg(target_os = "linux")]
+    wd: Option<nix::sys::inotify::WatchDescriptor>,
+}
+
 struct WatcherInner {
-    watches: Vec<(PathBuf, watch::Sender<()>)>,
+    watches: Vec<WatchEntry>,
     #[cfg(not(target_os = "linux"))]
-    mtimes: HashMap<PathBuf, std::time::SystemTime>,
+    fingerprints: HashMap<PathBuf, Option<u64>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn path_fingerprint(path: &std::path::Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    meta.is_dir().hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .hash(&mut hasher);
+    if meta.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            children.sort_by_key(|e| e.file_name());
+            for child in children {
+                child.file_name().to_string_lossy().hash(&mut hasher);
+                if let Ok(meta) = child.metadata() {
+                    meta.is_dir().hash(&mut hasher);
+                    meta.len().hash(&mut hasher);
+                    meta.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .hash(&mut hasher);
+                }
+            }
+        }
+    }
+    Some(hasher.finish())
 }
 
 impl Default for FileWatcher {
@@ -35,7 +75,7 @@ impl FileWatcher {
             inner: Mutex::new(WatcherInner {
                 watches: Vec::new(),
                 #[cfg(not(target_os = "linux"))]
-                mtimes: HashMap::new(),
+                fingerprints: HashMap::new(),
             }),
             #[cfg(target_os = "linux")]
             inotify,
@@ -54,7 +94,7 @@ impl FileWatcher {
         let mut inner = self.inner.lock().unwrap();
 
         #[cfg(target_os = "linux")]
-        {
+        let wd = {
             use nix::sys::inotify::AddWatchFlags;
             // For files, watch the parent directory and filter by filename.
             // For directories, watch the directory itself.
@@ -80,21 +120,24 @@ impl FileWatcher {
                     AddWatchFlags::IN_CLOSE_WRITE | AddWatchFlags::IN_MOVED_TO,
                 )
             };
-            if let Err(e) = self.inotify.add_watch(&watch_target, flags) {
-                tracing::warn!("failed to watch {}: {}", watch_target.display(), e);
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if let Ok(mtime) = meta.modified() {
-                    inner.mtimes.insert(path.clone(), mtime);
+            match self.inotify.add_watch(&watch_target, flags) {
+                Ok(wd) => Some(wd),
+                Err(e) => {
+                    tracing::warn!("failed to watch {}: {}", watch_target.display(), e);
+                    None
                 }
             }
-        }
+        };
 
-        inner.watches.push((path, tx));
+        #[cfg(not(target_os = "linux"))]
+        inner.fingerprints.insert(path.clone(), path_fingerprint(&path));
+
+        inner.watches.push(WatchEntry {
+            path,
+            sender: tx,
+            #[cfg(target_os = "linux")]
+            wd,
+        });
         rx
     }
 
@@ -128,21 +171,23 @@ impl FileWatcher {
                 }
             };
 
-            // Collect changed filenames from inotify events
-            let mut changed_names: Vec<String> = Vec::new();
+            // Collect (watch descriptor, filename) pairs from inotify events.
+            let mut events: Vec<(nix::sys::inotify::WatchDescriptor, Option<String>)> =
+                Vec::new();
             loop {
                 match self.inotify.read_events() {
-                    Ok(events) => {
-                        if events.is_empty() {
+                    Ok(batch) => {
+                        if batch.is_empty() {
                             break;
                         }
-                        for event in &events {
-                            if let Some(name) = &event.name {
-                                changed_names.push(name.to_string_lossy().to_string());
-                            } else {
-                                // Directory-level event (no name) - treat as changed
-                                changed_names.push(String::new());
-                            }
+                        for event in &batch {
+                            events.push((
+                                event.wd,
+                                event
+                                    .name
+                                    .as_ref()
+                                    .map(|n| n.to_string_lossy().to_string()),
+                            ));
                         }
                     }
                     Err(nix::errno::Errno::EAGAIN) => break,
@@ -155,22 +200,25 @@ impl FileWatcher {
 
             guard.clear_ready();
 
-            // Lock once, match event filenames against registered watches
-            if !changed_names.is_empty() {
+            if !events.is_empty() {
                 let inner = self.inner.lock().unwrap();
-                for (watched_path, sender) in &inner.watches {
-                    let should_notify = if watched_path.is_dir() {
-                        // Directory watch: any event in the dir triggers
-                        !changed_names.is_empty()
-                    } else {
-                        // File watch: match by filename (parent dir is watched)
-                        let file_name = watched_path.file_name()
-                            .map(|f| f.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        changed_names.iter().any(|n| n == &file_name)
-                    };
+                for entry in &inner.watches {
+                    let is_dir = entry.path.is_dir();
+                    let file_name = entry
+                        .path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let should_notify = events.iter().any(|(wd, name)| {
+                        entry.wd == Some(*wd)
+                            && if is_dir {
+                                true
+                            } else {
+                                name.as_deref() == Some(file_name.as_str())
+                            }
+                    });
                     if should_notify {
-                        let _ = sender.send(());
+                        let _ = entry.sender.send(());
                     }
                 }
             }
@@ -184,42 +232,32 @@ impl FileWatcher {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
-            // Collect changes first, then apply - avoids borrow conflict
+            // Collect changes first, then apply - avoids borrow conflict.
             let inner = self.inner.lock().unwrap();
-            let mut updates: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+            let mut updates: Vec<(PathBuf, Option<u64>)> = Vec::new();
             let mut to_notify: Vec<usize> = Vec::new();
 
-            for (i, (path, _)) in inner.watches.iter().enumerate() {
-                let current_mtime = std::fs::metadata(path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                let prev_mtime = inner.mtimes.get(path).copied();
-
-                let changed = match (current_mtime, prev_mtime) {
-                    (Some(cur), Some(prev)) => cur != prev,
-                    (Some(_), None) => true,   // file appeared
-                    (None, Some(_)) => true,   // file disappeared
-                    (None, None) => false,
-                };
-
-                if changed {
-                    updates.push((path.clone(), current_mtime));
+            for (i, entry) in inner.watches.iter().enumerate() {
+                let current = path_fingerprint(&entry.path);
+                let previous = inner
+                    .fingerprints
+                    .get(&entry.path)
+                    .copied()
+                    .unwrap_or(None);
+                if current != previous {
+                    updates.push((entry.path.clone(), current));
                     to_notify.push(i);
                 }
             }
-            drop(inner); // release immutable borrow
+            drop(inner);
 
             if !updates.is_empty() {
                 let mut inner = self.inner.lock().unwrap();
-                for (path, mtime) in updates {
-                    if let Some(t) = mtime {
-                        inner.mtimes.insert(path, t);
-                    } else {
-                        inner.mtimes.remove(&path);
-                    }
+                for (path, fingerprint) in updates {
+                    inner.fingerprints.insert(path, fingerprint);
                 }
                 for i in to_notify {
-                    let _ = inner.watches[i].1.send(());
+                    let _ = inner.watches[i].sender.send(());
                 }
             }
         }
