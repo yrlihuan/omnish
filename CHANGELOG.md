@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.9.6 (2026-12-31)
+
+### Features
+- Run `omnish agent` as a per-user background service on Linux or macOS. View online hosts in `/config` and let scheduled tasks call tools on selected hosts without an open shell (#703).
+- Create and manage user-defined tasks with `/tasks`. Each task has a TOML file under `~/.omnish/tasks/`, a persistent conversation, and a run log. Use `/config` to view schedules, toggle tasks, and choose target hosts and models (#705, #706).
+- Set a model per task or configure `llm.use_cases.task` for all scheduled tasks. Tasks without either setting use `llm.default` (#708).
+- Interactive chat can use `omnish_command` to manage user tasks and run selected `/debug` commands (#704).
+- Choose DeepSeek for web search and page fetching in the setup wizard. New installations default to DeepSeek. Existing configurations without a provider keep Brave for search and Jina for fetching (#709).
+
+### Fixes
+- Keep the last working schedule when a task reload fails. Runs already in progress keep their original settings (#707).
+- Save configuration changes atomically and clear credentials and custom endpoints when switching web providers.
+- Cache release archives during GitHub and local directory installations. When a client platform is missing from the cache, the Clients menu fetches its package on demand and retries deployment once (#710).
+
+### Compatibility
+- Protocol 28 adds host registration and remote tool calls. The minimum compatible protocol remains 25.
+
 ## v0.9.5 (2026-12-23)
 
 ### Fixes
