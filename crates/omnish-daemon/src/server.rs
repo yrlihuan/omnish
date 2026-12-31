@@ -5352,16 +5352,10 @@ fn format_task_session_messages(msgs: &[serde_json::Value], tail: usize) -> Stri
     out
 }
 
-async fn format_tasks_list(ctx: &HandlerCtx) -> String {
+fn format_tasks_list(ctx: &HandlerCtx) -> String {
     let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
     let runtime = ctx.task_ctx.agent_runtime.as_ref();
-    let mut lines = Vec::new();
-    {
-        let mgr = ctx.task_mgr.lock().await;
-        lines.push(mgr.format_list());
-    }
-    lines.push(String::new());
-    lines.push("Agent tasks:".to_string());
+    let mut lines = vec!["Agent tasks:".to_string()];
     let (configs, errors) = omnish_daemon::task_store::load_task_files(omnish_dir);
     if configs.is_empty() {
         lines.push("  (none)".to_string());
@@ -5389,74 +5383,58 @@ async fn format_tasks_list(ctx: &HandlerCtx) -> String {
         ));
     }
     for (name, err) in errors {
-        lines.push(format!("  ! invalid task '{}': {}", name, err));
+        if !omnish_daemon::task_store::is_builtin_task_name(&name) {
+            lines.push(format!("  ! invalid task '{}': {}", name, err));
+        }
     }
     lines.join("\n")
 }
 
 async fn show_task(ctx: &HandlerCtx, name: &str) -> Result<String, String> {
     let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-    match omnish_daemon::task_store::read_task_config(omnish_dir, name) {
-        Ok(cfg) => {
-            let runtime = ctx.task_ctx.agent_runtime.as_ref();
-            let running =
-                runtime.is_some_and(|r| omnish_daemon::agent_task::is_task_running(r, name));
-            let mut lines = vec![
-                format!("Task: {}", name),
-                format!("Schedule: {}", cfg.schedule),
-                format!("Enabled: {}", cfg.enabled),
-                format!("Running: {}", running),
-                format!("Timeout: {}s", cfg.timeout_secs),
-                format!("Targets: {}", cfg.targets.join(", ")),
-            ];
-            for target in &cfg.targets {
-                let online = target_is_online(&ctx.host_registry, target).await;
-                lines.push(format!(
-                    "  - {}: {}",
-                    target,
-                    if online { "online" } else { "offline" }
-                ));
-            }
-            lines.push(format!("Prompt:\n{}", cfg.prompt));
-            if let Some(tid) = ctx.conv_mgr.find_task_thread(name) {
-                let meta = ctx.conv_mgr.load_meta(&tid);
-                let rounds = ctx.conv_mgr.count_rounds(&tid);
-                lines.push(format!(
-                    "Session: {} (rounds={}, model={})",
-                    tid,
-                    rounds,
-                    meta.last_model.as_deref().unwrap_or("-")
-                ));
-            } else {
-                lines.push("Session: not created yet".to_string());
-            }
-            if let Some(last) = omnish_daemon::task_store::last_run_entry(omnish_dir, name) {
-                lines.push(format!("Last run: {}", format_run_entry(&last)));
-            } else {
-                lines.push("Last run: never".to_string());
-            }
-            Ok(lines.join("\n"))
-        }
-        Err(err) => {
-            let config = ctx.opts.daemon_config.read().unwrap();
-            if let Some(map) = config.tasks.get(name) {
-                let mut lines = vec![
-                    format!("Task: {} (built-in)", name),
-                    "Config:".to_string(),
-                ];
-                for (key, value) in map.iter() {
-                    lines.push(format!("  {} = {}", key, value));
-                }
-                Ok(lines.join("\n"))
-            } else {
-                Err(format!("task '{}' not found: {}", name, err))
-            }
-        }
+    let cfg = omnish_daemon::task_store::read_task_config(omnish_dir, name)
+        .map_err(|err| format!("task '{}' not found: {}", name, err))?;
+    let runtime = ctx.task_ctx.agent_runtime.as_ref();
+    let running =
+        runtime.is_some_and(|r| omnish_daemon::agent_task::is_task_running(r, name));
+    let mut lines = vec![
+        format!("Task: {}", name),
+        format!("Schedule: {}", cfg.schedule),
+        format!("Enabled: {}", cfg.enabled),
+        format!("Running: {}", running),
+        format!("Timeout: {}s", cfg.timeout_secs),
+        format!("Targets: {}", cfg.targets.join(", ")),
+    ];
+    for target in &cfg.targets {
+        let online = target_is_online(&ctx.host_registry, target).await;
+        lines.push(format!(
+            "  - {}: {}",
+            target,
+            if online { "online" } else { "offline" }
+        ));
     }
+    lines.push(format!("Prompt:\n{}", cfg.prompt));
+    if let Some(tid) = ctx.conv_mgr.find_task_thread(name) {
+        let meta = ctx.conv_mgr.load_meta(&tid);
+        let rounds = ctx.conv_mgr.count_rounds(&tid);
+        lines.push(format!(
+            "Session: {} (rounds={}, model={})",
+            tid,
+            rounds,
+            meta.last_model.as_deref().unwrap_or("-")
+        ));
+    } else {
+        lines.push("Session: not created yet".to_string());
+    }
+    if let Some(last) = omnish_daemon::task_store::last_run_entry(omnish_dir, name) {
+        lines.push(format!("Last run: {}", format_run_entry(&last)));
+    } else {
+        lines.push("Last run: never".to_string());
+    }
+    Ok(lines.join("\n"))
 }
 
 async fn run_task_command(ctx: &HandlerCtx, name: &str) -> Result<String, String> {
-    omnish_daemon::task_store::validate_task_name(name)?;
     let Some(runtime) = ctx.task_ctx.agent_runtime.as_ref() else {
         return Err("agent runtime unavailable".to_string());
     };
@@ -5515,53 +5493,11 @@ fn lock_task_operation_for_command(
     }
 }
 
-async fn set_builtin_task_enabled(
-    ctx: &HandlerCtx,
-    name: &str,
-    enabled: bool,
-) -> Result<String, String> {
-    let _op_guard = lock_task_operation_for_command(ctx, name, "change enabled state")?;
-    let key = format!("tasks.{}.enabled", name);
-    omnish_common::config_edit::set_toml_value_nested_bool(&ctx.opts.config_path, &key, enabled)
-        .map_err(|e| format!("{:#}", e))?;
-    match std::fs::read_to_string(&ctx.opts.config_path)
-        .ok()
-        .and_then(|content| {
-            toml::from_str::<omnish_common::config::DaemonConfig>(&content).ok()
-        }) {
-        Some(mut new_config) => {
-            new_config.normalize();
-            omnish_daemon::task_mgr::inject_task_defaults(&mut new_config.tasks);
-            *ctx.opts.daemon_config.write().unwrap() = new_config;
-        }
-        None => {
-            return Err(format!(
-                "failed to reload {} after writing {}",
-                ctx.opts.config_path.display(),
-                key
-            ))
-        }
-    }
-    if let Err(e) = reload_tasks_from_ctx(ctx).await {
-        return Ok(format!(
-            "{} built-in task '{}'\nWarning: task reload failed: {}",
-            if enabled { "Enabled" } else { "Disabled" },
-            name,
-            e
-        ));
-    }
-    Ok(format!(
-        "{} built-in task '{}'",
-        if enabled { "Enabled" } else { "Disabled" },
-        name
-    ))
-}
-
 fn tasks_help_text() -> &'static str {
     r#"Usage: /tasks [command] [options]
 
 Query
-  /tasks                            List built-in and user tasks
+  /tasks                            List user-defined tasks
   /tasks hosts                      List online agents
   /tasks show <name>                Show settings, session and last run
   /tasks help                       Show this help
@@ -5607,7 +5543,7 @@ Deletion
   --purge   Permanently remove the config, session files and logs.
 
 Tool limits (omnish_command)
-  Only interactive chat can use this tool. Built-in tasks are read-only.
+  Only interactive chat can use this tool.
   The tool cannot reset sessions or delete tasks with --purge."#
 }
 
@@ -5641,8 +5577,12 @@ async fn handle_tasks_command_inner(
         return Err("Usage: /tasks".to_string());
     }
     let args = &args[1..];
+    // Every subcommand with a target takes its task name immediately after the verb.
+    if let Some(name) = args.get(1) {
+        omnish_daemon::task_store::validate_task_name(name)?;
+    }
     match args.first().map(String::as_str) {
-        None => Ok(format_tasks_list(ctx).await),
+        None => Ok(format_tasks_list(ctx)),
         Some("help") if args.len() == 1 => Ok(tasks_help_text().to_string()),
         Some("hosts") if args.len() == 1 => {
             let agents = ctx
@@ -5670,7 +5610,6 @@ async fn handle_tasks_command_inner(
         Some("show") if args.len() == 2 => show_task(ctx, &args[1]).await,
         Some("new") if args.len() >= 2 => {
             let name = args[1].clone();
-            omnish_daemon::task_store::validate_task_name(&name)?;
             let flags = parse_task_change_flags(&args[2..])?;
             let schedule = flags
                 .schedule
@@ -5709,7 +5648,6 @@ async fn handle_tasks_command_inner(
         }
         Some("edit") if args.len() >= 2 => {
             let name = args[1].clone();
-            omnish_daemon::task_store::validate_task_name(&name)?;
             let flags = parse_task_change_flags(&args[2..])?;
             let resolved_targets = match flags.targets {
                 Some(targets_raw) => Some(resolve_task_targets(&ctx.host_registry, &targets_raw).await?),
@@ -5748,10 +5686,6 @@ async fn handle_tasks_command_inner(
         }
         Some("enable") if args.len() == 2 => {
             let name = args[1].clone();
-            if omnish_daemon::task_store::is_builtin_task_name(&name) {
-                return set_builtin_task_enabled(ctx, &name, true).await;
-            }
-            omnish_daemon::task_store::validate_task_name(&name)?;
             let _op_guard = lock_task_operation_for_command(ctx, &name, "enable task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
             let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
@@ -5767,10 +5701,6 @@ async fn handle_tasks_command_inner(
         }
         Some("disable") if args.len() == 2 => {
             let name = args[1].clone();
-            if omnish_daemon::task_store::is_builtin_task_name(&name) {
-                return set_builtin_task_enabled(ctx, &name, false).await;
-            }
-            omnish_daemon::task_store::validate_task_name(&name)?;
             let _op_guard = lock_task_operation_for_command(ctx, &name, "disable task")?;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
             let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
@@ -5787,7 +5717,6 @@ async fn handle_tasks_command_inner(
         Some("delete") if args.len() >= 2 => {
             let name = args[1].clone();
             let purge = parse_delete_task_args(&args[2..])?;
-            omnish_daemon::task_store::validate_task_name(&name)?;
             let _op_guard = lock_task_operation_for_command(ctx, &name, "delete task")
                 .map_err(|_| {
                     format!(
@@ -6464,6 +6393,75 @@ mod tests {
                 assert!(line.starts_with("  /tasks"), "missing indentation: {line}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tasks_list_only_shows_user_files_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        reload_tasks_from_ctx(&ctx).await.unwrap();
+        let debug = handle_debug_command("daemon", &ctx, "sess").await;
+        assert!(debug.display.contains("disconnect_sweep"));
+        assert_eq!(format_tasks_list(&ctx), "Agent tasks:\n  (none)");
+
+        let created = handle_tasks_command(
+            r#"tasks new demo --schedule "0 * * * *" --targets test@host --prompt "check""#,
+            &ctx,
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.display);
+        let tasks = dir.path().join("tasks");
+        std::fs::copy(tasks.join("demo.toml"), tasks.join("auto_update.toml")).unwrap();
+        std::fs::write(tasks.join("broken.toml"), "schedule = [").unwrap();
+
+        let hand = handle_tasks_command("tasks", &ctx).await;
+        let tool = execute_omnish_command_tool(
+            &serde_json::json!({"command": "/tasks"}),
+            &ctx,
+            "sess",
+        )
+        .await;
+        assert!(!hand.is_error && !tool.is_error);
+        assert_eq!(hand.display, tool.content);
+        assert_eq!(hand.display.matches("demo").count(), 1);
+        assert!(hand.display.contains("invalid task 'broken'"));
+        assert!(!hand.display.contains("auto_update"));
+        assert!(!hand.display.contains("disconnect_sweep"));
+
+        let disabled = handle_tasks_command("tasks disable demo", &ctx).await;
+        assert!(!disabled.is_error, "{}", disabled.display);
+        assert!(format_tasks_list(&ctx)
+            .lines()
+            .any(|line| line.contains("demo") && line.contains("disabled")));
+    }
+
+    #[tokio::test]
+    async fn tasks_reject_reserved_names_before_accessing_config_or_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        let config = "[tasks.auto_update]\nenabled = true\n";
+        std::fs::write(&ctx.opts.config_path, config).unwrap();
+        *ctx.opts.daemon_config.write().unwrap() = toml::from_str(config).unwrap();
+        let tid = ctx.conv_mgr.find_or_create_task_thread("auto_update");
+
+        for sub in [
+            "show auto_update", "new auto_update", "edit auto_update --disabled",
+            "enable auto_update", "disable auto_update", "run auto_update", "stop auto_update",
+            "logs auto_update", "session auto_update", "session auto_update compact",
+            "session auto_update reset", "delete auto_update", "delete auto_update --purge",
+        ] {
+            let hand = handle_tasks_command(&format!("tasks {sub}"), &ctx).await;
+            assert!(hand.is_error && hand.display.contains("reserved"), "{sub}");
+            let tool = execute_omnish_command_tool(
+                &serde_json::json!({"command": format!("/tasks {sub}")}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert!(tool.is_error, "{sub}");
+            assert_eq!(std::fs::read_to_string(&ctx.opts.config_path).unwrap(), config);
+        }
+        assert_eq!(ctx.conv_mgr.find_task_thread("auto_update"), Some(tid));
     }
 
     #[tokio::test]

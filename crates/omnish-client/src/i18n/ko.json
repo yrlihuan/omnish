@@ -139,7 +139,7 @@
   "command.help.thread_list": "최근 스레드 나열 (기본 20, /thread list N 으로 더 보기)",
   "command.help.thread_stats": "모든 스레드의 토큰 사용량 통계 표시",
   "command.help.thread_del": "대화 스레드 삭제",
-  "command.help.tasks": "예약된 작업 나열 또는 관리",
+  "command.help.tasks": "사용자 정의 작업 목록 보기 및 관리",
   "command.help.integrate": "omnish 를 tmux, screen 또는 ssh 와 통합",
   "command.help.thread_sandbox": "현재 스레드의 샌드박스 적용 전환 (채팅 모드)",
   "command.help.thread_rename": "현재 스레드 이름 변경 (비우면 해제)",

@@ -1213,7 +1213,7 @@ Config > LLM                          ← 面包屑（带层级指示）
 **其他命令:**
 - 通过 `handle_slash_command()` 分发到 `command::dispatch()`，支持所有主循环中的 `/` 命令
 - `/help` - 显示所有可用命令
-- `/tasks` - 查看或管理定时任务
+- `/tasks` - 查看或管理用户自定义任务
 - `/update` - 透明自重启到磁盘最新版本（issue #217）
 - `/config` - 通过Menu widget交互式编辑daemon配置（commit cc08b00），发送ConfigQuery/ConfigUpdate协议消息；使用即时逐项保存模式（`on_change` 回调每次变更立即发送 `ConfigUpdate` RPC），失败时自动回滚；Done/Cancelled 均直接退出（无需批量保存）；退出时显示配置变更 diff（变更前后值对比），页面布局重构为分节显示；打开时自动刷新陈旧的 backend use_proxy 值（commit 19ad611）；支持带点号的 backend 名称（如 gemini-3.1）
 - `/test picker [N]` - 隐藏测试命令（不在 `/help` 中显示），使用20个虚拟条目测试picker组件；`N` 为初始选中索引（commit 5df1e1b）
@@ -1574,7 +1574,7 @@ omnish-client 包含客户端事件日志系统，用于调试和监控异步事
 - `/thread list` - 列出所有对话线程（转发到守护进程，映射到 `__cmd:conversations`）
 - `/thread stats` - 显示线程 token 使用统计（转发到守护进程，映射到 `__cmd:conversations stats`，commit f043224, #442）
 - `/thread del` - 删除对话线程（转发到守护进程，映射到 `__cmd:conversations del`）
-- `/tasks [disable <name>]` - 查看或管理定时任务（转发到守护进程）
+- `/tasks [子命令]` - 查看或管理用户自定义任务（转发到守护进程，详见 `/tasks help`）
 - `/update` - 透明自重启到磁盘最新版本（issue #217）
 - `/test lock on` - 使用 Landlock 文件系统沙箱重启 shell（限制写入 /tmp、/dev/null、cwd、git repo根目录）
 - `/test lock off` - 不使用沙箱重启 shell（移除 Landlock 限制）

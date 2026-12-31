@@ -382,7 +382,7 @@ const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         path: "/tasks",
         kind: CommandKind::Daemon("tasks"),
-        help: "List or manage scheduled tasks",
+        help: "List or manage user-defined tasks",
     },
     CommandEntry {
         path: "/agent",

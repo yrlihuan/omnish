@@ -139,7 +139,7 @@
   "command.help.thread_list": "عرض الخيوط الأخيرة (الافتراضي 20، /thread list N لعرض المزيد)",
   "command.help.thread_stats": "عرض إحصائيات استخدام الرموز لجميع الخيوط",
   "command.help.thread_del": "حذف خيط محادثة",
-  "command.help.tasks": "عرض أو إدارة المهام المجدولة",
+  "command.help.tasks": "عرض المهام التي يحددها المستخدم أو إدارتها",
   "command.help.integrate": "دمج omnish مع tmux أو screen أو ssh",
   "command.help.thread_sandbox": "تبديل تطبيق sandbox للخيط الحالي (وضع الدردشة)",
   "command.help.thread_rename": "إعادة تسمية الخيط الحالي (فارغ للمسح)",

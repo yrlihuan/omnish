@@ -139,7 +139,7 @@
   "command.help.thread_list": "Lister les fils récents (20 par défaut, /thread list N pour plus)",
   "command.help.thread_stats": "Afficher les statistiques d'utilisation des tokens pour tous les fils",
   "command.help.thread_del": "Supprimer un fil de conversation",
-  "command.help.tasks": "Lister ou gérer les tâches planifiées",
+  "command.help.tasks": "Lister ou gérer les tâches définies par l’utilisateur",
   "command.help.integrate": "Intégrer omnish avec tmux, screen ou ssh",
   "command.help.thread_sandbox": "Activer/désactiver la sandbox pour le fil courant (mode chat)",
   "command.help.thread_rename": "Renommer le fil courant (vide pour effacer)",

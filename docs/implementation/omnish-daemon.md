@@ -1402,14 +1402,16 @@ clients = ["user@host1", "user@host2"]  # 要分发的客户端机器列表
 
 **返回:** `Result<()>`
 
-**用途:** 运行时管理，通过 `/tasks` 命令禁用特定任务
+**用途:** 在调度器内部禁用已注册的任务。
 
 #### `TaskManager::format_list()`
 格式化任务列表为可读的字符串（用于显示给用户）。
 
 **返回:** `String`
 
-**用途:** 在 `/tasks` 命令中显示当前的任务状态
+**用途:** 在 `/debug daemon` 中显示调度器已注册的任务，包括内置维护任务。
+
+`/tasks` 仅列出和管理 `~/.omnish/tasks/<name>.toml` 定义的用户任务，包括已禁用的任务。手输命令和 `omnish_command` 均拒绝使用内置任务名。普通删除后仍可使用 `/tasks logs <name>` 查询保留的日志。
 
 ### 创建 Job 的模式
 

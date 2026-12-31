@@ -139,7 +139,7 @@
   "command.help.thread_list": "列出最近的线程（默认 20，使用 /thread list N 显示更多）",
   "command.help.thread_stats": "显示所有线程的 token 使用统计",
   "command.help.thread_del": "删除对话线程",
-  "command.help.tasks": "列出或管理定时任务",
+  "command.help.tasks": "列出或管理用户自定义任务",
   "command.help.integrate": "集成 omnish 到 tmux、screen 或 ssh",
   "command.help.thread_sandbox": "切换当前线程的沙箱强制（聊天模式）",
   "command.help.thread_rename": "重命名当前线程（参数为空时清除）",

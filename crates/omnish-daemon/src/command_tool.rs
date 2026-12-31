@@ -1,9 +1,7 @@
 //! Daemon-side `omnish_command` tool: lets interactive-chat LLMs invoke a
 //! whitelisted omnish slash command as if typed at the `>` prompt.
 
-use crate::task_store::{
-    is_builtin_task_name, parse_task_session_args, TaskSessionAction,
-};
+use crate::task_store::{parse_task_session_args, validate_task_name, TaskSessionAction};
 use crate::tool_registry::ToolRegistry;
 use omnish_common::command::{parse_limit, parse_redirect, shell_split, OutputLimit};
 use std::sync::Arc;
@@ -136,6 +134,9 @@ fn validate_tasks_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Ok(());
     }
+    if let Some(name) = args.get(1) {
+        validate_task_name(name)?;
+    }
     let sub = args[0].as_str();
     match sub {
         "help" => {
@@ -160,13 +161,6 @@ fn validate_tasks_args(args: &[String]) -> Result<(), String> {
             if args.len() < 2 {
                 return Err("usage: /tasks new <name> --schedule <cron> --targets <targets> --prompt <prompt>".to_string());
             }
-            let name = &args[1];
-            if is_builtin_task_name(name) {
-                return Err(format!(
-                    "cannot create built-in task '{}' via omnish_command",
-                    name
-                ));
-            }
             Ok(())
         }
         "delete" => {
@@ -176,22 +170,10 @@ fn validate_tasks_args(args: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            if is_builtin_task_name(&args[1]) {
-                return Err(format!(
-                    "managing built-in task '{}' is not allowed via omnish_command",
-                    args[1]
-                ));
-            }
             Ok(())
         }
         "session" => {
             let session = parse_task_session_args(args)?;
-            if is_builtin_task_name(&session.name) {
-                return Err(format!(
-                    "managing built-in task '{}' is not allowed via omnish_command",
-                    session.name
-                ));
-            }
             if session.action == TaskSessionAction::Reset {
                 return Err("'/tasks session reset' is not allowed via omnish_command".to_string());
             }
@@ -200,13 +182,6 @@ fn validate_tasks_args(args: &[String]) -> Result<(), String> {
         "edit" | "enable" | "disable" | "run" | "stop" => {
             if args.len() < 2 {
                 return Err(format!("usage: /tasks {} <name>", sub));
-            }
-            let name = &args[1];
-            if is_builtin_task_name(name) {
-                return Err(format!(
-                    "managing built-in task '{}' is not allowed via omnish_command",
-                    name
-                ));
             }
             Ok(())
         }
@@ -338,6 +313,19 @@ mod tests {
             )
         );
         assert!(parsed.limit.is_none());
+    }
+
+    #[test]
+    fn all_scheduled_maintenance_tasks_are_reserved() {
+        for task in crate::task_mgr::create_all_tasks(&Default::default()) {
+            for verb in [
+                "show", "new", "edit", "enable", "disable", "run", "stop", "logs", "session",
+                "delete",
+            ] {
+                let command = format!("/tasks {verb} {}", task.name());
+                assert!(parse_model_command(&command).is_err(), "{command}");
+            }
+        }
     }
 
     #[test]

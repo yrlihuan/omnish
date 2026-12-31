@@ -139,7 +139,7 @@
   "command.help.thread_list": "List recent threads (default 20, /thread list N for more)",
   "command.help.thread_stats": "Show token usage statistics for all threads",
   "command.help.thread_del": "Delete a conversation thread",
-  "command.help.tasks": "List or manage scheduled tasks",
+  "command.help.tasks": "List or manage user-defined tasks",
   "command.help.integrate": "Integrate omnish with tmux, screen, or ssh",
   "command.help.thread_sandbox": "Toggle sandbox enforcement for current thread (chat mode)",
   "command.help.thread_rename": "Rename current thread (empty to clear override)",

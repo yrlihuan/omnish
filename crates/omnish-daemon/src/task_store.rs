@@ -111,10 +111,7 @@ pub fn validate_task_name(name: &str) -> Result<(), String> {
         ));
     }
     if is_builtin_task_name(name) {
-        return Err(format!(
-            "task '{}' collides with a built-in task name",
-            name
-        ));
+        return Err(format!("task name '{}' is reserved", name));
     }
     Ok(())
 }

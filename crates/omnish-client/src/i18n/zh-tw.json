@@ -139,7 +139,7 @@
   "command.help.thread_list": "列出最近的執行緒（預設 20，使用 /thread list N 顯示更多）",
   "command.help.thread_stats": "顯示所有執行緒的 token 使用統計",
   "command.help.thread_del": "刪除對話執行緒",
-  "command.help.tasks": "列出或管理定時任務",
+  "command.help.tasks": "列出或管理使用者自訂任務",
   "command.help.integrate": "整合 omnish 到 tmux、screen 或 ssh",
   "command.help.thread_sandbox": "切換目前執行緒的沙箱強制（聊天模式）",
   "command.help.thread_rename": "重新命名目前執行緒（參數為空時清除）",

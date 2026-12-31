@@ -139,7 +139,7 @@
   "command.help.thread_list": "最近のスレッドを一覧表示（デフォルト 20、/thread list N でさらに表示）",
   "command.help.thread_stats": "全スレッドのトークン使用状況を表示",
   "command.help.thread_del": "会話スレッドを削除",
-  "command.help.tasks": "スケジュールされたタスクを一覧表示または管理",
+  "command.help.tasks": "ユーザー定義タスクの一覧表示と管理",
   "command.help.integrate": "omnish を tmux、screen、または ssh と統合",
   "command.help.thread_sandbox": "現在のスレッドのサンドボックス適用を切替（チャットモード）",
   "command.help.thread_rename": "現在のスレッドを改名（引数なしで解除）",

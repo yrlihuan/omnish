@@ -178,8 +178,8 @@ Built-in commands:
 /sessions                 # list active sessions
 /thread list              # list conversation threads
 /thread del <n>[,<n>...]  # delete thread(s) by number (interactive multi-select if omitted)
-/tasks                    # list scheduled tasks and their status
-/tasks disable <name>     # disable a scheduled task
+/tasks                    # list user-defined tasks and their status
+/tasks disable <name>     # disable scheduling for a user-defined task
 /config                   # interactive configuration menu
 /integrate tmux           # add omnish as default shell in ~/.tmux.conf
 /integrate screen         # add omnish as shell in ~/.screenrc
@@ -206,7 +206,8 @@ Session data is stored under `~/.omnish/`:
 ├── install.sh               # installer (also used for --upgrade)
 ├── deploy.sh                # client deployment script
 ├── client.toml              # per-host client config (daemon_addr, sandbox)
-├── daemon.toml              # all configuration (daemon, client, LLM, tasks)
+├── daemon.toml              # daemon, client, LLM and built-in task settings
+├── tasks/<name>.toml        # user-defined tasks managed with /tasks
 ├── omnish.sock              # Unix domain socket
 ├── auth_token               # shared auth token (0600)
 ├── tls/                     # TLS cert and key for TCP mode

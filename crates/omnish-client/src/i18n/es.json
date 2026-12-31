@@ -139,7 +139,7 @@
   "command.help.thread_list": "Listar hilos recientes (20 por defecto, /thread list N para más)",
   "command.help.thread_stats": "Mostrar estadísticas de uso de tokens de todos los hilos",
   "command.help.thread_del": "Eliminar un hilo de conversación",
-  "command.help.tasks": "Listar o gestionar tareas programadas",
+  "command.help.tasks": "Listar o gestionar tareas definidas por el usuario",
   "command.help.integrate": "Integrar omnish con tmux, screen o ssh",
   "command.help.thread_sandbox": "Alternar aplicación de sandbox para el hilo actual (modo chat)",
   "command.help.thread_rename": "Renombrar hilo actual (vacío para limpiar)",
