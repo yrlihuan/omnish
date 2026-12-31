@@ -5558,39 +5558,57 @@ async fn set_builtin_task_enabled(
 }
 
 fn tasks_help_text() -> &'static str {
-    "/tasks commands:\n\
-  /tasks\n\
-      List built-in and user agent tasks.\n\
-  /tasks help\n\
-      Show this help.\n\
-  /tasks hosts\n\
-      List currently online host agents.\n\
-  /tasks show <name>\n\
-      Show task config, targets, session, and last run.\n\
-  /tasks new <name> --schedule <cron> --targets <targets> --prompt <prompt> [--timeout <secs>] [--disabled]\n\
-      Create ~/.omnish/tasks/<name>.toml. targets is comma-separated user@host; host-only is accepted only if it matches one online agent. Cron accepts 5 or 6 fields. Default timeout is 600 seconds.\n\
-  /tasks edit <name> [--schedule <cron>] [--targets <targets>] [--prompt <prompt>] [--timeout <secs>] [--enabled|--disabled]\n\
-      Update selected fields. Task name is immutable and the session is preserved.\n\
-  /tasks enable <name>\n\
-  /tasks disable <name>\n\
-  /tasks run <name>\n\
-      Start a manual run in the background and print its run_id. Check completion via /tasks logs.\n\
-  /tasks stop <name>\n\
-      Request cancellation of a running task.\n\
-  /tasks logs <name> [run_id] [--tail N]\n\
-      Show recent run records (default tail 10).\n\
-  /tasks session <name> [--tail N]\n\
-  /tasks session <name> compact\n\
-  /tasks session <name> reset\n\
-  /tasks delete <name> [--purge]\n\
-      Default deletes config and soft-deletes the session, keeping logs. --purge also removes session files and logs. Client task workspaces are not deleted.\n\
-\n\
-omnish_command restrictions:\n\
-  - Available only in interactive chat, not in scheduled background tasks.\n\
-  - Built-in tasks cannot be created, edited, enabled, disabled, run, stopped, deleted, or session-managed via the tool.\n\
-  - 'delete --purge' and 'session reset' are rejected for the tool.\n\
-  - A running task cannot be deleted; stop it first.\n\
-  - Use quotes for prompts containing spaces or operators, for example --prompt \"CPU > 80%\"."
+    r#"Usage: /tasks [command] [options]
+
+Query
+  /tasks                            List built-in and user tasks
+  /tasks hosts                      List online agents
+  /tasks show <name>                Show settings, session and last run
+  /tasks help                       Show this help
+
+Management
+  /tasks new <name> ...             Create ~/.omnish/tasks/<name>.toml
+  /tasks edit <name> ...            Edit settings, keeping name and session
+  /tasks enable <name>              Enable scheduled runs
+  /tasks disable <name>             Disable scheduled runs
+  /tasks delete <name> [--purge]    Delete a task (see Deletion below)
+
+Execution
+  /tasks run <name>                 Start a background run and print run_id
+  /tasks stop <name>                Request cancellation of the current run
+  /tasks logs <name> [run_id]       Show recent runs (--tail N, default 10)
+
+Session
+  /tasks session <name> [--tail N]  Show recent messages (default: last 20)
+  /tasks session <name> compact     Summarize earlier messages
+  /tasks session <name> reset       Start a fresh session on the next run
+
+Options for new and edit
+  New tasks require --schedule, --targets and --prompt.
+  When editing, specify only the options you want to change.
+
+  --schedule <cron>     Quote a 5- or 6-field cron expression
+  --targets <list>      Comma-separated user@host pairs. A host alone must
+                        match exactly one online agent.
+  --prompt <text>       Quote prompts with spaces or operators like > or |
+  --timeout <secs>      Maximum run time in seconds (default: 600)
+  --enabled             Enable scheduling (default for new tasks)
+  --disabled            Disable scheduling
+
+Examples
+  /tasks new cpu --schedule "0 * * * *" --targets dev@box --prompt "Check CPU"
+  /tasks edit cpu --prompt "Report CPU usage > 80%"
+  /tasks run cpu
+  /tasks logs cpu --tail 5
+
+Deletion
+  Stop running tasks first. Both modes keep client workspaces.
+  Default   Remove the config, mark the session as deleted and keep logs.
+  --purge   Permanently remove the config, session files and logs.
+
+Tool limits (omnish_command)
+  Only interactive chat can use this tool. Built-in tasks are read-only.
+  The tool cannot reset sessions or delete tasks with --purge."#
 }
 
 fn parse_delete_task_args(args: &[String]) -> Result<bool, String> {
@@ -6434,6 +6452,17 @@ mod tests {
             push_registry,
             host_registry,
             pending_agent_tool_calls,
+        }
+    }
+
+    #[test]
+    fn tasks_help_preserves_indentation_and_fits_80_columns() {
+        let help = tasks_help_text();
+        for line in help.lines() {
+            assert!(line.len() < 80, "line too long for 80 columns: {line}");
+            if line.trim_start().starts_with("/tasks") {
+                assert!(line.starts_with("  /tasks"), "missing indentation: {line}");
+            }
         }
     }
 
