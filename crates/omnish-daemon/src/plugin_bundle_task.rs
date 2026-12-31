@@ -52,9 +52,9 @@ impl ScheduledTask for PluginBundleTask {
         ].into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> Result<Job> {
         let bundler = ctx.daemon.plugin_bundler.clone();
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let bundler = bundler.clone();
             Box::pin(async move {
                 tracing::debug!("task [plugin_bundle] started");
@@ -72,6 +72,6 @@ impl ScheduledTask for PluginBundleTask {
                 }
                 tracing::debug!("task [plugin_bundle] finished");
             })
-        })?)
+        }))?)
     }
 }

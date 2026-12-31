@@ -303,49 +303,12 @@ async fn async_main() -> Result<i32> {
 
     let daemon_config_arc = std::sync::Arc::new(std::sync::RwLock::new(config.clone()));
 
-    // Keep daemon_config_arc in sync with daemon.toml file changes.
-    // ConfigQuery reads from this arc; without this, manual edits to daemon.toml
-    // (e.g. use_proxy = true) wouldn't be reflected in /config until daemon restart.
-    {
-        let llm_rx = config_watcher.subscribe(config_watcher::ConfigSection::Llm);
-        let sandbox_rx = config_watcher.subscribe(config_watcher::ConfigSection::Sandbox);
-        let plugins_rx = config_watcher.subscribe(config_watcher::ConfigSection::Plugins);
-        let tasks_rx = config_watcher.subscribe(config_watcher::ConfigSection::Tasks);
-        let client_rx = config_watcher.subscribe(config_watcher::ConfigSection::Client);
-        let dca = Arc::clone(&daemon_config_arc);
-        tokio::spawn(async move {
-            let mut llm = llm_rx;
-            let mut sandbox = sandbox_rx;
-            let mut plugins = plugins_rx;
-            let mut tasks = tasks_rx;
-            let mut client = client_rx;
-            loop {
-                tokio::select! {
-                    Ok(()) = llm.changed() => {
-                        let config = llm.borrow_and_update().clone();
-                        *dca.write().unwrap() = (*config).clone();
-                    }
-                    Ok(()) = sandbox.changed() => {
-                        let config = sandbox.borrow_and_update().clone();
-                        *dca.write().unwrap() = (*config).clone();
-                    }
-                    Ok(()) = plugins.changed() => {
-                        let config = plugins.borrow_and_update().clone();
-                        *dca.write().unwrap() = (*config).clone();
-                    }
-                    Ok(()) = tasks.changed() => {
-                        let config = tasks.borrow_and_update().clone();
-                        *dca.write().unwrap() = (*config).clone();
-                    }
-                    Ok(()) = client.changed() => {
-                        let config = client.borrow_and_update().clone();
-                        *dca.write().unwrap() = (*config).clone();
-                    }
-                    else => break,
-                }
-            }
-        });
-    }
+    // Subscribe before any asynchronous scheduler setup so intervening changes are observed.
+    let mut llm_changes = config_watcher.subscribe(config_watcher::ConfigSection::Llm);
+    let mut sandbox_changes = config_watcher.subscribe(config_watcher::ConfigSection::Sandbox);
+    let mut plugin_changes = config_watcher.subscribe(config_watcher::ConfigSection::Plugins);
+    let mut builtin_changes = config_watcher.subscribe(config_watcher::ConfigSection::Tasks);
+    let mut client_changes = config_watcher.subscribe(config_watcher::ConfigSection::Client);
 
     // Hot-reload plugins on config change (enable/disable). Both this path
     // and the filesystem event path go through `rescan` so there is one
@@ -386,52 +349,46 @@ async fn async_main() -> Result<i32> {
     let tasks_file_rx = file_watcher.watch(tasks_dir);
 
     let mut task_mgr = omnish_daemon::task_mgr::TaskManager::new().await?;
-    let all_tasks =
-        omnish_daemon::task_mgr::create_all_tasks_with_files(&config.tasks, &omnish_dir);
-    if let Err(e) = task_mgr.reload(&all_tasks, &task_ctx).await {
-        tracing::warn!("initial task registration failed: {:#}", e);
-    }
+    task_mgr.reload_builtins(&config.tasks, &task_ctx).await.log_errors();
+    task_mgr.reload_agent_files(&task_ctx).await.log_errors();
     task_mgr.start().await?;
     let task_mgr = Arc::new(tokio::sync::Mutex::new(task_mgr));
 
-    // Hot-reload built-in tasks on daemon.toml change
+    // Notifications are wakeups, not snapshots. Read the affected source
+    // under the same mutex used by explicit saves, never before waiting for it.
     {
-        let tasks_rx = config_watcher.subscribe(config_watcher::ConfigSection::Tasks);
+        let mut files = tasks_file_rx;
         let tm = Arc::clone(&task_mgr);
         let tctx = task_ctx.clone();
-        let od = omnish_dir.clone();
+        let path = config_path.clone();
         tokio::spawn(async move {
-            let mut rx = tasks_rx;
-            while rx.changed().await.is_ok() {
-                let config = rx.borrow_and_update().clone();
-                let all_tasks = omnish_daemon::task_mgr::create_all_tasks_with_files(
-                    &config.tasks,
-                    &od,
-                );
+            let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                let reload_builtins = tokio::select! {
+                    Ok(()) = builtin_changes.changed() => true,
+                    Ok(()) = llm_changes.changed() => false,
+                    Ok(()) = sandbox_changes.changed() => false,
+                    Ok(()) = plugin_changes.changed() => false,
+                    Ok(()) = client_changes.changed() => false,
+                    Ok(()) = files.changed() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tm.lock().await.reload_agent_files(&tctx).await.log_errors();
+                        continue;
+                    }
+                    _ = cleanup.tick() => {
+                        tm.lock().await.cleanup_retired().await;
+                        continue;
+                    }
+                };
                 let mut mgr = tm.lock().await;
-                if let Err(e) = mgr.reload(&all_tasks, &tctx).await {
-                    tracing::warn!("task reload failed: {}", e);
-                }
-            }
-        });
-    }
-
-    // Hot-reload agent tasks on ~/.omnish/tasks/*.toml change
-    {
-        let tm = Arc::clone(&task_mgr);
-        let tctx = task_ctx.clone();
-        tokio::spawn(async move {
-            let mut rx = tasks_file_rx;
-            while rx.changed().await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let config = tctx.daemon_config.read().unwrap().clone();
-                let all_tasks = omnish_daemon::task_mgr::create_all_tasks_with_files(
-                    &config.tasks,
-                    &tctx.daemon.omnish_dir,
-                );
-                let mut mgr = tm.lock().await;
-                if let Err(e) = mgr.reload(&all_tasks, &tctx).await {
-                    tracing::warn!("task file reload failed: {}", e);
+                match config_watcher::read_config(&path) {
+                    Ok(cfg) => {
+                        if reload_builtins {
+                            mgr.reload_builtins(&cfg.tasks, &tctx).await.log_errors();
+                        }
+                        *tctx.daemon_config.write().unwrap() = cfg;
+                    }
+                    Err(e) => tracing::warn!("keeping previous configuration: {e:#}"),
                 }
             }
         });

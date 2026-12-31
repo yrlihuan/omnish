@@ -201,6 +201,7 @@ LLM 后端抽象和实现，支持多种 LLM 提供商，提供统一的补全�
 - **SandboxRules**：沙箱许可规则模块，白名单规则
 - **FileWatcher 与 ConfigWatcher**：共享文件监视基础设施，ConfigWatcher 分节发布/订阅机制，支持 LLM 后端热重载
 - **TaskManager 与定时任务**：基于 tokio-cron-scheduler 的集中式任务管理器，内置任务：house_keeping（合并会话驱逐与磁盘清理，统一保留期）、hourly_summary、daily_notes（基于 hourly summaries 汇总）、thread_summary、auto_update、plugin_bundle、writer_idle（周期性关闭空闲 stream.bin writer 释放 fd）、disconnect_sweep（清理无 SessionEnd 断连的会话）；均使用 SharedLlmBackend
+- **定时任务热更新**（#707）按来源核对任务、暂存配置、切换 Job UUID、保留执行快照及失败时的原调度
 - **补全采样**：pending sample 捕获→accepted 标志更新→条件写入，JSONL 持久化
 - **update_thread_usage() / format_thread_stats()**：线程用量持久化（last_response + cumulative 双参数），`/thread stats` 显示
 - **并发与锁设计**：RwLock 分层（sessions/meta/commands 读多写少），Mutex 独占，两阶段驱逐和快照式清理避免锁争用

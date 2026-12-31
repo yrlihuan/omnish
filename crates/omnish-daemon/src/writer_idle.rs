@@ -50,11 +50,11 @@ impl ScheduledTask for WriterIdleTask {
         .into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> Result<Job> {
         let mgr = ctx.session_mgr.clone();
         let minutes = self.config.get_u64("idle_minutes", 10);
         let max_idle = Duration::from_secs(minutes * 60);
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let mgr = mgr.clone();
             Box::pin(async move {
                 tracing::debug!("task [writer_idle] started");
@@ -64,7 +64,7 @@ impl ScheduledTask for WriterIdleTask {
                 }
                 tracing::debug!("task [writer_idle] finished");
             })
-        })?)
+        }))?)
     }
 }
 
@@ -116,7 +116,7 @@ mod tests {
         let task = WriterIdleTask::new(config);
         assert!(task.enabled());
         assert_eq!(task.name(), "writer_idle");
-        let job = task.create_job(&ctx);
+        let job = task.create_job(&ctx, Default::default());
         assert!(job.is_ok());
     }
 }

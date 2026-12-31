@@ -1446,19 +1446,46 @@ async fn handle_chat_interrupt(ci: ChatInterrupt, ctx: &HandlerCtx, tx: mpsc::Se
     let _ = tx.send(Message::Ack).await;
 }
 
+/// Serialize daemon.toml edits with task reloads. For task changes, apply
+/// the entire form to a sibling file, then publish only after jobs are ready.
+async fn save_config_changes(
+    ctx: &HandlerCtx,
+    changes: &[ConfigChange],
+) -> Result<crate::config_schema::ConfigSideEffects> {
+    let mut mgr = ctx.task_mgr.lock().await;
+    let path = &ctx.opts.config_path;
+    let names = crate::config_schema::changed_tasks(changes)?;
+    if names.is_empty() {
+        let effects = crate::config_schema::apply_config_changes(path, changes)?;
+        if let Ok(config) = crate::config_watcher::read_config(path) {
+            *ctx.opts.daemon_config.write().unwrap() = config;
+        }
+        return Ok(effects);
+    }
+
+    // Keep a symlink to daemon.toml intact when replacing the underlying file.
+    let path = if path.try_exists()? { path.canonicalize()? } else { path.clone() };
+    let staged = omnish_daemon::task_store::StagedConfig::new(&path)?;
+    let effects = crate::config_schema::apply_config_changes(staged.path(), changes)?;
+    let config = crate::config_watcher::read_config(staged.path())?;
+    for name in &names {
+        omnish_daemon::task_mgr::validate_builtin(&config.tasks, name)?;
+    }
+    let mut tasks = omnish_daemon::task_mgr::create_all_tasks(&config.tasks);
+    tasks.retain(|task| names.contains(task.name()));
+    anyhow::ensure!(tasks.len() == names.len(), "unknown scheduled task");
+    mgr.save_changes(&tasks, &ctx.task_ctx, || staged.commit()).await?;
+    *ctx.opts.daemon_config.write().unwrap() = config;
+    Ok(effects)
+}
+
 async fn handle_config_update(
     changes: Vec<ConfigChange>,
     ctx: &HandlerCtx,
     tx: mpsc::Sender<Message>,
 ) {
-    let result = crate::config_schema::apply_config_changes(&ctx.opts.config_path, &changes);
-    match result {
+    match save_config_changes(ctx, &changes).await {
         Ok(effects) => {
-            // Reload config after successful write
-            if let Ok(mut new_config) = omnish_common::config::load_daemon_config() {
-                omnish_daemon::task_mgr::inject_task_defaults(&mut new_config.tasks);
-                *ctx.opts.daemon_config.write().unwrap() = new_config;
-            }
             // Spawn background deploy tasks; results are pushed back as NoticePush.
             if !effects.deploy_targets.is_empty() {
                 let omnish_dir = omnish_common::config::omnish_dir();
@@ -5183,18 +5210,6 @@ fn parse_task_change_flags(args: &[String]) -> Result<TaskChangeFlags, String> {
     Ok(flags)
 }
 
-async fn reload_tasks_from_ctx(ctx: &HandlerCtx) -> Result<(), String> {
-    let config = ctx.opts.daemon_config.read().unwrap().clone();
-    let all_tasks = omnish_daemon::task_mgr::create_all_tasks_with_files(
-        &config.tasks,
-        &ctx.task_ctx.daemon.omnish_dir,
-    );
-    let mut mgr = ctx.task_mgr.lock().await;
-    mgr.reload(&all_tasks, &ctx.task_ctx)
-        .await
-        .map_err(|e| format!("{:#}", e))
-}
-
 async fn resolve_task_targets(
     host_registry: &HostRegistry,
     raw: &str,
@@ -5622,28 +5637,26 @@ async fn handle_tasks_command_inner(
                 .prompt
                 .ok_or_else(|| "--prompt is required".to_string())?;
             let _op_guard = lock_task_operation_for_command(ctx, &name, "create task")?;
-            let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            if omnish_daemon::task_store::task_config_path(omnish_dir, &name).exists() {
-                return Err(format!("task '{}' already exists", name));
-            }
-            let config = omnish_daemon::task_store::TaskFileConfig {
-                schedule,
-                enabled: flags.enabled.unwrap_or(true),
-                targets,
-                prompt,
-                timeout_secs: flags.timeout_secs.unwrap_or(600),
-            };
-            let cfg = omnish_daemon::task_store::write_task_config(omnish_dir, &name, config)?;
-            let mut msg = format!(
+            let mut mgr = ctx.task_mgr.lock().await;
+            let cfg = mgr.save_agent(&ctx.task_ctx, &name, |old| {
+                if old.is_some() {
+                    return Err(format!("task '{}' already exists", name));
+                }
+                Ok(omnish_daemon::task_store::TaskFileConfig {
+                    schedule,
+                    enabled: flags.enabled.unwrap_or(true),
+                    targets,
+                    prompt,
+                    timeout_secs: flags.timeout_secs.unwrap_or(600),
+                })
+            }).await?;
+            let msg = format!(
                 "Created task '{}' (schedule={}, targets={}, enabled={})",
                 name,
                 cfg.schedule,
                 cfg.targets.join(","),
                 cfg.enabled
             );
-            if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                msg.push_str(&format!("\nWarning: task reload failed: {}", e));
-            }
             Ok(msg)
         }
         Some("edit") if args.len() >= 2 => {
@@ -5654,65 +5667,46 @@ async fn handle_tasks_command_inner(
                 None => None,
             };
             let _op_guard = lock_task_operation_for_command(ctx, &name, "edit task")?;
-            let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
-            if let Some(schedule) = flags.schedule {
-                cfg.schedule = schedule;
-            }
-            if let Some(targets) = resolved_targets {
-                cfg.targets = targets;
-            }
-            if let Some(prompt) = flags.prompt {
-                cfg.prompt = prompt;
-            }
-            if let Some(timeout) = flags.timeout_secs {
-                cfg.timeout_secs = timeout;
-            }
-            if let Some(enabled) = flags.enabled {
-                cfg.enabled = enabled;
-            }
-            let cfg = omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
-            let mut msg = format!(
+            let mut mgr = ctx.task_mgr.lock().await;
+            let cfg = mgr.save_agent(&ctx.task_ctx, &name, |old| {
+                let mut cfg = old.ok_or_else(|| format!("task '{}' not found", name))?;
+                if let Some(schedule) = flags.schedule {
+                    cfg.schedule = schedule;
+                }
+                if let Some(targets) = resolved_targets {
+                    cfg.targets = targets;
+                }
+                if let Some(prompt) = flags.prompt {
+                    cfg.prompt = prompt;
+                }
+                if let Some(timeout) = flags.timeout_secs {
+                    cfg.timeout_secs = timeout;
+                }
+                if let Some(enabled) = flags.enabled {
+                    cfg.enabled = enabled;
+                }
+                Ok(cfg)
+            }).await?;
+            let msg = format!(
                 "Updated task '{}' (schedule={}, targets={}, enabled={})",
                 name,
                 cfg.schedule,
                 cfg.targets.join(","),
                 cfg.enabled
             );
-            if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                msg.push_str(&format!("\nWarning: task reload failed: {}", e));
-            }
             Ok(msg)
         }
-        Some("enable") if args.len() == 2 => {
-            let name = args[1].clone();
-            let _op_guard = lock_task_operation_for_command(ctx, &name, "enable task")?;
-            let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
-            cfg.enabled = true;
-            omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
-            if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                return Ok(format!(
-                    "Enabled task '{}'\nWarning: task reload failed: {}",
-                    name, e
-                ));
-            }
-            Ok(format!("Enabled task '{}'", name))
-        }
-        Some("disable") if args.len() == 2 => {
-            let name = args[1].clone();
-            let _op_guard = lock_task_operation_for_command(ctx, &name, "disable task")?;
-            let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
-            let mut cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
-            cfg.enabled = false;
-            omnish_daemon::task_store::write_task_config(omnish_dir, &name, cfg)?;
-            if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                return Ok(format!(
-                    "Disabled task '{}'\nWarning: task reload failed: {}",
-                    name, e
-                ));
-            }
-            Ok(format!("Disabled task '{}'", name))
+        Some(action @ ("enable" | "disable")) if args.len() == 2 => {
+            let name = &args[1];
+            let _op_guard = lock_task_operation_for_command(ctx, name, &format!("{action} task"))?;
+            let mut mgr = ctx.task_mgr.lock().await;
+            mgr.save_agent(&ctx.task_ctx, name, |old| {
+                let mut cfg = old.ok_or_else(|| format!("task '{}' not found", name))?;
+                cfg.enabled = action == "enable";
+                Ok(cfg)
+            }).await?;
+            let status = if action == "enable" { "Enabled" } else { "Disabled" };
+            Ok(format!("{status} task '{name}'"))
         }
         Some("delete") if args.len() >= 2 => {
             let name = args[1].clone();
@@ -5724,9 +5718,10 @@ async fn handle_tasks_command_inner(
                         name
                     )
                 })?;
+            let mut mgr = ctx.task_mgr.lock().await;
             let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
             omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
-            omnish_daemon::task_store::delete_task_config(omnish_dir, &name)?;
+            mgr.delete_agent(&ctx.task_ctx, &name)?;
             if let Some(tid) = ctx.conv_mgr.find_task_thread(&name) {
                 if purge {
                     ctx.conv_mgr.purge_thread(&tid);
@@ -5739,10 +5734,7 @@ async fn handle_tasks_command_inner(
                     omnish_dir, &name,
                 ));
             }
-            let mut msg = format!("Deleted task '{}'", name);
-            if let Err(e) = reload_tasks_from_ctx(ctx).await {
-                msg.push_str(&format!("\nWarning: task reload failed: {}", e));
-            }
+            let msg = format!("Deleted task '{}'", name);
             Ok(msg)
         }
         Some("run") if args.len() == 2 => run_task_command(ctx, &args[1]).await,
@@ -6384,6 +6376,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn config_form_failure_keeps_file_runtime_and_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        let path = &ctx.opts.config_path;
+        let original = "[tasks.auto_update]\nenabled = true\nschedule = '0 * * * *'\n";
+        std::fs::write(path, original).unwrap();
+        let config = crate::config_watcher::read_config(path).unwrap();
+        ctx.task_mgr.lock().await.reload_builtins(&config.tasks, &ctx.task_ctx).await;
+        *ctx.opts.daemon_config.write().unwrap() = config;
+        let before = ctx.task_mgr.lock().await.format_list();
+        assert!(before.contains("auto_update"));
+
+        let disable = ConfigChange {
+            path: "general.auto_update.enabled".into(),
+            value: "false".into(),
+        };
+        let invalid = ConfigChange {
+            path: "general.auto_update.schedule".into(),
+            value: "bad schedule".into(),
+        };
+        assert!(save_config_changes(&ctx, &[disable.clone(), invalid]).await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        assert!(ctx.opts.daemon_config.read().unwrap().tasks["auto_update"].get_bool("enabled", false));
+        assert_eq!(ctx.task_mgr.lock().await.format_list(), before);
+
+        save_config_changes(&ctx, &[disable]).await.unwrap();
+        assert!(!ctx.task_mgr.lock().await.format_list().contains("auto_update"));
+        assert!(!crate::config_watcher::read_config(path).unwrap().tasks["auto_update"].get_bool("enabled", true));
+    }
+
+    #[tokio::test]
+    async fn concurrent_task_edits_and_file_reload_keep_both_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        for name in ["a", "b"] {
+            let cmd = format!(r#"tasks new {name} --schedule "0 * * * *" --targets a@host --prompt old"#);
+            let result = handle_tasks_command(&cmd, &ctx).await;
+            assert!(!result.is_error, "{}", result.display);
+        }
+        let (a, _, b) = tokio::join!(
+            handle_tasks_command("tasks edit a --prompt changed", &ctx),
+            async { ctx.task_mgr.lock().await.reload_agent_files(&ctx.task_ctx).await },
+            handle_tasks_command("tasks disable b", &ctx),
+        );
+        assert!(!a.is_error && !b.is_error);
+        let mut mgr = ctx.task_mgr.lock().await;
+        let report = mgr.reload_agent_files(&ctx.task_ctx).await;
+        assert!(report.added.is_empty() && report.updated.is_empty() && report.removed.is_empty());
+        assert!(report.failed.is_empty());
+        let active = mgr.list();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, "a");
+        assert_eq!(omnish_daemon::task_store::read_task_config(dir.path(), "a").unwrap().prompt, "changed");
+    }
+
     #[test]
     fn tasks_help_preserves_indentation_and_fits_80_columns() {
         let help = tasks_help_text();
@@ -6399,7 +6447,9 @@ mod tests {
     async fn tasks_list_only_shows_user_files_once() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_handler_ctx(dir.path()).await;
-        reload_tasks_from_ctx(&ctx).await.unwrap();
+        let mut config = omnish_common::config::TasksConfig::default();
+        omnish_daemon::task_mgr::inject_task_defaults(&mut config);
+        ctx.task_mgr.lock().await.reload_builtins(&config, &ctx.task_ctx).await;
         let debug = handle_debug_command("daemon", &ctx, "sess").await;
         assert!(debug.display.contains("disconnect_sweep"));
         assert_eq!(format_tasks_list(&ctx), "Agent tasks:\n  (none)");

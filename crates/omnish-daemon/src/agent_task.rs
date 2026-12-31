@@ -4,7 +4,7 @@
 use crate::conversation_mgr::{ConversationManager, ThreadUsage};
 use crate::host_registry::{HostAgent, HostRegistry};
 use crate::plugin::{PluginManager, PluginType};
-use crate::task_mgr::{ScheduledTask, TaskContext};
+use crate::task_mgr::{JobGate, ScheduledTask, TaskContext};
 use crate::task_store::{run_log_path, TaskFileConfig};
 use crate::tool_registry::ToolRegistry;
 use anyhow::Result;
@@ -216,17 +216,6 @@ impl AgentTask {
     }
 }
 
-pub fn load_agent_tasks(omnish_dir: &Path) -> Vec<Box<dyn ScheduledTask>> {
-    let (configs, errors) = crate::task_store::load_task_files(omnish_dir);
-    for (name, error) in errors {
-        tracing::warn!("skipping invalid task file '{}': {}", name, error);
-    }
-    configs
-        .into_iter()
-        .map(|(name, config)| Box::new(AgentTask::new(&name, config)) as Box<dyn ScheduledTask>)
-        .collect()
-}
-
 impl ScheduledTask for AgentTask {
     fn name(&self) -> &str {
         &self.name
@@ -241,35 +230,31 @@ impl ScheduledTask for AgentTask {
     }
 
     fn config_fingerprint(&self) -> String {
-        serde_json::to_string(&serde_json::json!({
-            "enabled": self.enabled,
-            "schedule": self.schedule,
-            "targets": self.config.targets,
-            "prompt": self.config.prompt,
-            "timeout_secs": self.config.timeout_secs,
-        }))
-        .unwrap_or_default()
+        serde_json::to_string(&self.config).expect("serializable task config")
+    }
+
+    fn agent_config(&self) -> Option<&TaskFileConfig> {
+        Some(&self.config)
     }
 
     fn defaults() -> HashMap<String, serde_json::Value> {
         HashMap::new()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: JobGate) -> Result<Job> {
         let name = self.name.clone();
-        let config = self.config.clone();
         let schedule = self.schedule.clone();
         let ctx = ctx.clone();
 
         Ok(Job::new_async_tz(
             schedule.as_str(),
             chrono::Local,
-            move |_uuid, _lock| {
+            gate.clone().wrap(move |uuid, _lock| {
                 let name = name.clone();
-                let config = config.clone();
+                let gate = gate.clone();
                 let ctx = ctx.clone();
                 Box::pin(async move {
-                    match run_agent_task_from_ctx(&ctx, &name, &config, None).await {
+                    match run_agent_task_from_ctx(&ctx, &name, &gate, uuid).await {
                         Ok(TaskEnd::Completed) => {}
                         Ok(end) => {
                             tracing::warn!("agent task '{}' ended incomplete: {:?}", name, end)
@@ -277,7 +262,7 @@ impl ScheduledTask for AgentTask {
                         Err(e) => tracing::warn!("agent task '{}' failed: {:#}", name, e),
                     }
                 })
-            },
+            }),
         )?)
     }
 }
@@ -311,8 +296,8 @@ async fn run_agent_task_from_ctx_with_lease(
 async fn run_agent_task_from_ctx(
     ctx: &TaskContext,
     task_name: &str,
-    config: &TaskFileConfig,
-    run_id: Option<String>,
+    gate: &JobGate,
+    uuid: Uuid,
 ) -> Result<TaskEnd> {
     let Some(runtime) = ctx.agent_runtime.as_ref() else {
         anyhow::bail!("agent runtime unavailable");
@@ -321,7 +306,11 @@ async fn run_agent_task_from_ctx(
         tracing::info!("agent task '{}' is already running; skipping tick", task_name);
         return Ok(TaskEnd::Completed);
     };
-    run_agent_task_from_ctx_with_lease(ctx, task_name, config, run_id, lease).await
+    // A replacement may have been published while we acquired the lease.
+    let Some(config) = gate.snapshot(uuid) else {
+        return Ok(TaskEnd::Completed);
+    };
+    run_agent_task_from_ctx_with_lease(ctx, task_name, &config, None, lease).await
 }
 
 /// Trigger a task file run manually using an already-acquired run lease and

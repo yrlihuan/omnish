@@ -149,9 +149,74 @@ pub fn read_task_config(omnish_dir: &Path, name: &str) -> Result<TaskFileConfig,
     let path = task_config_path(omnish_dir, name);
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    parse_task_config(&path, name, &content)
+}
+
+fn parse_task_config(path: &Path, name: &str, content: &str) -> Result<TaskFileConfig, String> {
     let config: TaskFileConfig =
-        toml::from_str(&content).map_err(|e| format!("invalid TOML in {}: {}", path.display(), e))?;
+        toml::from_str(content).map_err(|e| format!("invalid TOML in {}: {}", path.display(), e))?;
     config.validate_and_normalize(name)
+}
+
+/// Stage a config edit next to its destination. Scheduler registration may
+/// yield, so recheck the original bytes before replacing an external edit.
+pub struct StagedConfig {
+    destination: PathBuf,
+    original: Option<Vec<u8>>,
+    file: tempfile::NamedTempFile,
+}
+
+impl StagedConfig {
+    pub fn new(path: &Path) -> anyhow::Result<Self> {
+        let destination = path.to_owned();
+        let parent = destination.parent().ok_or_else(|| anyhow::anyhow!("invalid config path"))?;
+        let file = tempfile::NamedTempFile::new_in(parent)?;
+        let original = match std::fs::read(&destination) {
+            Ok(bytes) => {
+                std::fs::write(file.path(), &bytes)?;
+                Some(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { destination, original, file })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn commit(self) -> anyhow::Result<()> {
+        let path = self.destination;
+        if let Some(before) = self.original {
+            anyhow::ensure!(std::fs::read(&path)? == before, "{} changed during save", path.display());
+            self.file.as_file().set_permissions(std::fs::metadata(&path)?.permissions())?;
+            self.file.persist(&path)?;
+        } else {
+            self.file.persist_noclobber(&path)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn stage_task_config(
+    omnish_dir: &Path,
+    name: &str,
+    update: impl FnOnce(Option<TaskFileConfig>) -> Result<TaskFileConfig, String>,
+) -> Result<(StagedConfig, TaskFileConfig), String> {
+    validate_task_name(name)?;
+    std::fs::create_dir_all(tasks_dir(omnish_dir)).map_err(|e| e.to_string())?;
+    let path = task_config_path(omnish_dir, name);
+    let staged = StagedConfig::new(&path).map_err(|e| format!("cannot stage {}: {}", path.display(), e))?;
+    let old = staged.original.as_ref().map(|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        parse_task_config(&path, name, text)
+    }).transpose()?;
+    let config = update(old)?.validate_and_normalize(name)?;
+    let content = toml::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    std::fs::write(staged.path(), format!("{}\n", content))
+        .map_err(|e| format!("cannot stage {}: {}", path.display(), e))?;
+    Ok((staged, config))
 }
 
 pub fn write_task_config(
@@ -159,24 +224,8 @@ pub fn write_task_config(
     name: &str,
     config: TaskFileConfig,
 ) -> Result<TaskFileConfig, String> {
-    let config = config.validate_and_normalize(name)?;
-    let dir = tasks_dir(omnish_dir);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create {}: {}", dir.display(), e))?;
-    let path = task_config_path(omnish_dir, name);
-    let tmp = dir.join(format!(
-        ".{}.toml.tmp.{}",
-        name,
-        std::process::id()
-    ));
-    let content = toml::to_string_pretty(&config)
-        .map_err(|e| format!("failed to serialize task '{}': {}", name, e))?;
-    std::fs::write(&tmp, format!("{}\n", content))
-        .map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("failed to replace {}: {}", path.display(), e));
-    }
+    let (staged, config) = stage_task_config(omnish_dir, name, |_| Ok(config))?;
+    staged.commit().map_err(|e| format!("failed to save task '{}': {}", name, e))?;
     Ok(config)
 }
 
@@ -191,28 +240,32 @@ pub type TaskLoadResult = (Vec<(String, TaskFileConfig)>, Vec<(String, String)>)
 /// Load all valid task files. Returns valid configs plus (file name, error)
 /// pairs for malformed/invalid files; invalid tasks are skipped, not fatal.
 pub fn load_task_files(omnish_dir: &Path) -> TaskLoadResult {
-    let dir = tasks_dir(omnish_dir);
+    match scan_task_files(omnish_dir) {
+        Ok(result) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => (vec![], vec![(tasks_dir(omnish_dir).display().to_string(), e.to_string())]),
+    }
+}
+
+/// A partial scan cannot establish that an old file was removed. Propagate
+/// directory errors separately from errors tied to an individual filename.
+pub(crate) fn scan_task_files(omnish_dir: &Path) -> std::io::Result<TaskLoadResult> {
     let mut valid = Vec::new();
     let mut errors = Vec::new();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (valid, errors),
-        Err(e) => {
-            errors.push((
-                dir.display().to_string(),
-                format!("failed to read tasks directory: {}", e),
-            ));
-            return (valid, errors);
-        }
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_file() || path.extension().is_none_or(|ext| ext != "toml") {
+    for entry in std::fs::read_dir(tasks_dir(omnish_dir))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "toml") {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        // Avoid opening pipes or devices. Preserve a diagnostic for a
+        // directory, broken symlink or unreadable file replacing a task.
+        if !path.is_file() {
+            errors.push((stem.to_string(), "expected a readable task file".to_string()));
+            continue;
+        }
         match read_task_config(omnish_dir, stem) {
             Ok(config) => valid.push((stem.to_string(), config)),
             Err(e) => errors.push((stem.to_string(), e)),
@@ -220,7 +273,7 @@ pub fn load_task_files(omnish_dir: &Path) -> TaskLoadResult {
     }
     valid.sort_by(|a, b| a.0.cmp(&b.0));
     errors.sort_by(|a, b| a.0.cmp(&b.0));
-    (valid, errors)
+    Ok((valid, errors))
 }
 
 pub fn load_run_logs(omnish_dir: &Path, name: &str) -> Result<Vec<serde_json::Value>, String> {

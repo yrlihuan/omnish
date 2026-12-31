@@ -41,6 +41,14 @@ impl ConfigSection {
     }
 }
 
+pub(crate) fn read_config(path: &std::path::Path) -> anyhow::Result<DaemonConfig> {
+    let content = std::fs::read_to_string(path)?;
+    let mut config: DaemonConfig = toml::from_str(&content)?;
+    config.normalize();
+    omnish_daemon::task_mgr::inject_task_defaults(&mut config.tasks);
+    Ok(config)
+}
+
 impl ConfigWatcher {
     /// Sections that have diff + notify implemented in reload().
     /// The compile-time guard test in config_schema.rs asserts that all schema
@@ -109,10 +117,7 @@ impl ConfigWatcher {
     /// File I/O and TOML parsing happen before acquiring the write lock.
     pub fn reload(&self) -> anyhow::Result<()> {
         // Read and parse outside the lock
-        let content = std::fs::read_to_string(&self.config_path)?;
-        let mut new_config: DaemonConfig = toml::from_str(&content)?;
-        new_config.normalize();
-        omnish_daemon::task_mgr::inject_task_defaults(&mut new_config.tasks);
+        let new_config = read_config(&self.config_path)?;
 
         // Lock briefly for diff + swap
         let mut current = self.current.write().unwrap();

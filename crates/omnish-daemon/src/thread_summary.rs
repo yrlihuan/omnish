@@ -58,12 +58,12 @@ impl ScheduledTask for ThreadSummaryTask {
         ].into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> anyhow::Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> anyhow::Result<Job> {
         let conv_mgr = ctx.conv_mgr.clone();
         let llm_holder = ctx.llm_backend.clone();
         let daemon_config = ctx.daemon_config.clone();
         let push_registry = ctx.daemon.push_registry.clone();
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let conv_mgr = conv_mgr.clone();
             let push_registry = push_registry.clone();
             let llm = llm_holder.read().unwrap().clone();
@@ -83,7 +83,7 @@ impl ScheduledTask for ThreadSummaryTask {
                 }
                 tracing::debug!("task [thread_summary] finished");
             })
-        })?)
+        }))?)
     }
 }
 

@@ -144,7 +144,7 @@ impl ScheduledTask for HourlySummaryTask {
         ].into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> anyhow::Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> anyhow::Result<Job> {
         let mgr = ctx.session_mgr.clone();
         let conv_mgr = ctx.conv_mgr.clone();
         let llm_holder = ctx.llm_backend.clone();
@@ -154,7 +154,7 @@ impl ScheduledTask for HourlySummaryTask {
         // Local timezone, matching `daily_notes`: an hour-aligned schedule must
         // fire on local day boundaries so the midnight run lands in the right
         // day's folder (issue #680 review).
-        Ok(Job::new_async_tz(self.schedule(), Local, move |_uuid, _lock| {
+        Ok(Job::new_async_tz(self.schedule(), Local, gate.wrap(move |_uuid, _lock| {
             let mgr = mgr.clone();
             let conv_mgr = conv_mgr.clone();
             let llm = llm_holder.read().unwrap().get_backend(UseCase::Analysis);
@@ -169,7 +169,7 @@ impl ScheduledTask for HourlySummaryTask {
                 }
                 tracing::debug!("task [hourly_summary] finished");
             })
-        })?)
+        }))?)
     }
 }
 

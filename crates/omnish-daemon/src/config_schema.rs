@@ -573,6 +573,25 @@ pub struct ConfigSideEffects {
     pub backends_changed: bool,
 }
 
+/// Follow TOML keys rather than menu labels (e.g. daily_summary maps to daily_notes).
+pub fn changed_tasks(changes: &[ConfigChange]) -> anyhow::Result<std::collections::HashSet<String>> {
+    let schema = parse_schema();
+    let mut names = std::collections::HashSet::new();
+    for change in changes {
+        let Some(item) = find_schema_item(&schema, &change.path) else {
+            continue;
+        };
+        let key = item.toml_key.as_deref().unwrap_or(&change.path);
+        if let Some((name, field)) = key.strip_prefix("tasks.").and_then(|s| s.split_once('.')) {
+            if field == "enabled" {
+                change.value.parse::<bool>()?;
+            }
+            names.insert(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// Apply config changes to daemon.toml. Returns side effects (deploys to
 /// spawn, plugins to install) that must be scheduled by the caller.
 pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> anyhow::Result<ConfigSideEffects> {

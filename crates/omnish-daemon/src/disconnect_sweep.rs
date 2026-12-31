@@ -67,11 +67,11 @@ impl ScheduledTask for DisconnectSweepTask {
         .into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> Result<Job> {
         let mgr = ctx.session_mgr.clone();
         let minutes = self.config.get_u64("grace_minutes", DEFAULT_GRACE_MINUTES);
         let grace = Duration::from_secs(minutes * 60);
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let mgr = mgr.clone();
             Box::pin(async move {
                 tracing::debug!("task [disconnect_sweep] started (grace={}m)", minutes);
@@ -89,7 +89,7 @@ impl ScheduledTask for DisconnectSweepTask {
                 // which no other task needs.
                 tracing::debug!("task [disconnect_sweep] finished");
             })
-        })?)
+        }))?)
     }
 }
 
@@ -141,7 +141,7 @@ mod tests {
         let task = DisconnectSweepTask::new(config);
         assert!(task.enabled());
         assert_eq!(task.name(), "disconnect_sweep");
-        let job = task.create_job(&ctx);
+        let job = task.create_job(&ctx, Default::default());
         assert!(job.is_ok());
     }
 }

@@ -45,12 +45,12 @@ impl ScheduledTask for AutoUpdateTask {
         ].into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> Result<Job> {
         let check_url = self.config.get_opt_string("check_url");
         let restart_signal = ctx.daemon.restart_signal.clone();
         let update_cache = ctx.daemon.update_cache.clone();
         let daemon_config = ctx.daemon_config.clone();
-        Ok(Job::new_async_tz(self.schedule(), chrono::Local, move |_uuid, _lock| {
+        Ok(Job::new_async_tz(self.schedule(), chrono::Local, gate.wrap(move |_uuid, _lock| {
             let check_url = check_url.clone();
             let restart_signal = restart_signal.clone();
             let update_cache = update_cache.clone();
@@ -155,6 +155,6 @@ impl ScheduledTask for AutoUpdateTask {
                 tracing::info!("task [auto_update] upgrade complete, requesting daemon restart");
                 restart_signal.notify_one();
             })
-        })?)
+        }))?)
     }
 }

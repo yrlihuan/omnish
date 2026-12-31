@@ -287,10 +287,11 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
 - 收到变更后调用 `PluginManager::reload_plugins(new_config.plugins, &tool_registry)` 处理插件的启用/禁用切换
 - 禁用插件时清除工具并调用 `ToolRegistry::unregister_by_plugin()`；启用时重新读取 `tool.json` 并注册
 
-**TaskManager 热重载集成：**
-- `main.rs` 中 spawn 后台任务订阅 `ConfigSection::Tasks`
-- 收到变更后调用 `create_all_tasks(&new_config.tasks)` 重建任务列表，再调用 `TaskManager::reload(tasks, ctx)` 执行增量更新
-- 增量更新仅移除/重建配置（schedule/enabled）发生变化的任务，未变化的任务保持原有调度位置
+**TaskManager 热重载（#707）**
+
+- `daemon.toml` 和 `tasks/*.toml` 各自触发 `reload_builtins` 和 `reload_agent_files`。监听事件只负责唤醒，拿到 TaskManager 锁后才读取配置。两种来源独立更新。
+- `ReconcileReport` 按任务记录新增、更新、移除和失败。无效文件仍占用任务名，目录扫描失败时保留原有调度。修复文件即可再次触发更新。只有成功扫描确认文件消失或显式禁用才撤销该任务。
+- 外部编辑失败时保留磁盘上的编辑内容，日志记录错误。上一次有效调度只保存在内存中，重启不会恢复无效文件对应的旧 Job。
 
 ### `UpdateCache`（`crates/omnish-daemon/src/update_cache.rs`）
 更新包缓存管理器，管理 `~/.omnish/updates/{os}-{arch}/` 目录下的平台安装包，为客户端版本检查和包分发提供支持。
@@ -1192,10 +1193,11 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 
 **ScheduledTask trait:**
 统一的定时任务接口，所有内置任务均实现此 trait：
-- `name() -> &'static str` - 人类可读的任务名称（作为 TaskManager 的 key）
+- `name() -> &str` - 人类可读的任务名称（作为 TaskManager 的 key）
 - `schedule() -> &str` - cron 表达式
 - `enabled() -> bool` - 是否启用（从 ConfigMap 读取，硬编码默认值）
-- `create_job(&TaskContext) -> Result<Job>` - 使用共享上下文构建 tokio-cron-scheduler Job
+- `create_job(&TaskContext, JobGate) -> Result<Job>` - 使用共享上下文构建 Job，通过 `gate.wrap` 限制回调只执行当前生效的 UUID。
+- `agent_config()` - 用户任务提供执行配置。定时执行拿到同名任务锁后读取一次快照，本次执行始终使用同一份配置。
 
 **TaskContext 共享上下文：**
 - `session_mgr`: `Arc<SessionManager>` - 会话管理器
@@ -1368,6 +1370,15 @@ clients = ["user@host1", "user@host2"]  # 要分发的客户端机器列表
 
 **注意:** 使用本地时区进行cron调度（通过`chrono::Local`）
 
+#### 主动保存与切换
+
+`/tasks` 的修改命令先取得同名任务操作锁，再取得 TaskManager 锁。现有 `/config` 的内置任务设置也通过 TaskManager 锁串行写入。两者都在同目录的临时文件中暂存配置。
+
+1. 校验配置。`save_changes` 先为需要重新调度的任务准备 Job，注册期间旧 UUID 仍然有效。只修改用户任务的 targets、prompt 或 timeout 时复用原 Job。
+2. 提交前再次比较文件内容，发现外部编辑则放弃本次写入。创建、注册或持久化失败时向调用方返回错误，旧调度继续生效。
+3. 文件替换成功后同步发布有效 UUID 和执行配置。已开始的执行不受影响。停用或删除会撤销有效 UUID，过期回调无法再启动任务。
+4. 失效或未提交的 Job 由 `cleanup_retired` 清理。热更新和每 30 秒的定时清理都会重试未成功移除的 UUID。
+
 #### `TaskManager::register()`
 注册一个新的定时任务。
 
@@ -1435,16 +1446,16 @@ impl ScheduledTask for MyTask {
     fn schedule(&self) -> &str { &self.schedule }
     fn enabled(&self) -> bool { self.config.get_bool("enabled", true) }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: JobGate) -> Result<Job> {
         let mgr = ctx.session_mgr.clone();
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let mgr = mgr.clone();
             Box::pin(async move {
                 if let Err(e) = perform_task(&mgr).await {
                     tracing::warn!("task failed: {}", e);
                 }
             })
-        })?)
+        }))?)
     }
 }
 ```

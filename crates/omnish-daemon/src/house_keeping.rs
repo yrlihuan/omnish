@@ -65,12 +65,12 @@ impl ScheduledTask for HouseKeepingTask {
         .into()
     }
 
-    fn create_job(&self, ctx: &TaskContext) -> Result<Job> {
+    fn create_job(&self, ctx: &TaskContext, gate: crate::task_mgr::JobGate) -> Result<Job> {
         let mgr = ctx.session_mgr.clone();
         let period = self.config.get_string("period", "2 weeks");
         let hours = period_to_hours(&period);
         let max_age = Duration::from_secs(hours * 3600);
-        Ok(Job::new_async(self.schedule(), move |_uuid, _lock| {
+        Ok(Job::new_async(self.schedule(), gate.wrap(move |_uuid, _lock| {
             let mgr = mgr.clone();
             Box::pin(async move {
                 tracing::debug!("task [house_keeping] started (period={}h)", hours);
@@ -85,7 +85,7 @@ impl ScheduledTask for HouseKeepingTask {
                 }
                 tracing::debug!("task [house_keeping] finished");
             })
-        })?)
+        }))?)
     }
 }
 
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(task.name(), "house_keeping");
         assert!(task.enabled());
         assert_eq!(task.schedule(), "0 0 * * * *");
-        let job = task.create_job(&ctx);
+        let job = task.create_job(&ctx, Default::default());
         assert!(job.is_ok());
     }
 }
