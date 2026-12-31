@@ -531,6 +531,7 @@ mod tests {
             targets: vec!["host-a".to_string()],
             prompt: "collect status".to_string(),
             timeout_secs: 600,
+            model: None,
         };
         crate::task_store::write_task_config(dir.path(), "host_health", cfg).unwrap();
         let ctx = make_test_ctx(&dir);

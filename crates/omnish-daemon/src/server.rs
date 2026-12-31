@@ -5130,6 +5130,8 @@ struct TaskChangeFlags {
     prompt: Option<String>,
     timeout_secs: Option<u64>,
     enabled: Option<bool>,
+    model: Option<String>,
+    no_model: bool,
     purge: bool,
 }
 
@@ -5195,6 +5197,20 @@ fn parse_task_change_flags(args: &[String]) -> Result<TaskChangeFlags, String> {
                 }
                 flags.enabled = Some(false);
             }
+            "--model" => {
+                let value = flag_value(args, &mut i, inline, key)?;
+                let value = value.trim();
+                if value.is_empty() {
+                    return Err("--model must not be empty; use --no-model to clear".to_string());
+                }
+                flags.model = Some(value.to_string());
+            }
+            "--no-model" => {
+                if inline.is_some() {
+                    return Err("--no-model does not take a value".to_string());
+                }
+                flags.no_model = true;
+            }
             "--purge" => {
                 if inline.is_some() {
                     return Err("--purge does not take a value".to_string());
@@ -5206,6 +5222,9 @@ fn parse_task_change_flags(args: &[String]) -> Result<TaskChangeFlags, String> {
             }
             other => return Err(format!("unexpected argument '{}'", other)),
         }
+    }
+    if flags.model.is_some() && flags.no_model {
+        return Err("--model and --no-model cannot be used together".to_string());
     }
     Ok(flags)
 }
@@ -5387,11 +5406,12 @@ fn format_tasks_list(ctx: &HandlerCtx) -> String {
             .and_then(|v| v["ended_at"].as_str())
             .unwrap_or("");
         lines.push(format!(
-            "  {:<20} {:<8} schedule={:<16} targets={} running={} last={} {}",
+            "  {:<20} {:<8} schedule={:<16} targets={} model={} running={} last={} {}",
             name,
             if cfg.enabled { "enabled" } else { "disabled" },
             cfg.schedule,
             cfg.targets.join(","),
+            cfg.model.as_deref().unwrap_or("default(task)"),
             if running { "yes" } else { "no" },
             last_status,
             last_at
@@ -5419,6 +5439,10 @@ async fn show_task(ctx: &HandlerCtx, name: &str) -> Result<String, String> {
         format!("Running: {}", running),
         format!("Timeout: {}s", cfg.timeout_secs),
         format!("Targets: {}", cfg.targets.join(", ")),
+        format!(
+            "Model: {}",
+            cfg.model.as_deref().unwrap_or("default (task use case)")
+        ),
     ];
     for target in &cfg.targets {
         let online = target_is_online(&ctx.host_registry, target).await;
@@ -5543,6 +5567,9 @@ Options for new and edit
                         match exactly one online agent.
   --prompt <text>       Quote prompts with spaces or operators like > or |
   --timeout <secs>      Maximum run time in seconds (default: 600)
+  --model <backend>     LLM backend name from [llm.backends]; defaults to the
+                        task use case backend (falling back to global default)
+  --no-model            Remove a per-task LLM override
   --enabled             Enable scheduling (default for new tasks)
   --disabled            Disable scheduling
 
@@ -5648,14 +5675,16 @@ async fn handle_tasks_command_inner(
                     targets,
                     prompt,
                     timeout_secs: flags.timeout_secs.unwrap_or(600),
+                    model: if flags.no_model { None } else { flags.model },
                 })
             }).await?;
             let msg = format!(
-                "Created task '{}' (schedule={}, targets={}, enabled={})",
+                "Created task '{}' (schedule={}, targets={}, enabled={}, model={})",
                 name,
                 cfg.schedule,
                 cfg.targets.join(","),
-                cfg.enabled
+                cfg.enabled,
+                cfg.model.as_deref().unwrap_or("default(task)")
             );
             Ok(msg)
         }
@@ -5685,14 +5714,20 @@ async fn handle_tasks_command_inner(
                 if let Some(enabled) = flags.enabled {
                     cfg.enabled = enabled;
                 }
+                if let Some(model) = flags.model {
+                    cfg.model = Some(model);
+                } else if flags.no_model {
+                    cfg.model = None;
+                }
                 Ok(cfg)
             }).await?;
             let msg = format!(
-                "Updated task '{}' (schedule={}, targets={}, enabled={})",
+                "Updated task '{}' (schedule={}, targets={}, enabled={}, model={})",
                 name,
                 cfg.schedule,
                 cfg.targets.join(","),
-                cfg.enabled
+                cfg.enabled,
+                cfg.model.as_deref().unwrap_or("default(task)")
             );
             Ok(msg)
         }
@@ -5832,13 +5867,13 @@ async fn handle_tasks_command_inner(
             };
             match action {
                 omnish_daemon::task_store::TaskSessionAction::Compact => {
+                    let omnish_dir = &ctx.task_ctx.daemon.omnish_dir;
+                    let cfg = omnish_daemon::task_store::read_task_config(omnish_dir, &name)?;
                     let multi = ctx.llm();
-                    let meta = ctx.conv_mgr.load_meta(&tid);
-                    let backend = meta
-                        .model
-                        .as_ref()
-                        .and_then(|model| multi.get_backend_by_name(model))
-                        .unwrap_or_else(|| multi.get_backend(UseCase::Chat));
+                    let backend = omnish_daemon::agent_task::resolve_task_backend(
+                        &multi,
+                        cfg.model.as_deref(),
+                    )?;
                     let language = ctx.opts.daemon_config.read().unwrap().client.language.clone();
                     match omnish_daemon::agent_task::compact_task_session(
                         &ctx.conv_mgr,
@@ -6532,6 +6567,29 @@ mod tests {
         .await;
         assert!(!created.is_error, "{}", created.content);
         assert!(dir.path().join("tasks/demo.toml").is_file());
+        let initial_file = std::fs::read_to_string(dir.path().join("tasks/demo.toml")).unwrap();
+        assert!(!initial_file.contains("model ="));
+
+        for (command, expected) in [
+            ("/tasks edit demo --model custom-backend", "Model: custom-backend"),
+            ("/tasks edit demo --no-model", "Model: default (task use case)"),
+        ] {
+            let result = execute_omnish_command_tool(
+                &serde_json::json!({"command": command}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert!(!result.is_error, "{}", result.content);
+            let shown = execute_omnish_command_tool(
+                &serde_json::json!({"command": "/tasks show demo"}),
+                &ctx,
+                "sess",
+            )
+            .await;
+            assert!(!shown.is_error, "{}", shown.content);
+            assert!(shown.content.contains(expected), "{}", shown.content);
+        }
 
         let hand = handle_builtin_command(
             &Request {

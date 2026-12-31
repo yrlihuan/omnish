@@ -323,6 +323,29 @@ pub fn remove_toml_table(path: &Path, key: &str) -> anyhow::Result<()> {
     })
 }
 
+/// Remove a nested key if it exists; missing parent tables or keys are a no-op.
+pub fn remove_toml_key_optional(path: &Path, key: &str) -> anyhow::Result<()> {
+    with_locked_doc(path, |doc| {
+        let segments = split_key_path(key);
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let (parents, leaf) = segments.split_at(segments.len() - 1);
+        let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+        for seg in parents {
+            let Some(next) = table
+                .get_mut(seg)
+                .and_then(|value| value.as_table_like_mut())
+            else {
+                return Ok(());
+            };
+            table = next;
+        }
+        table.remove(&leaf[0]);
+        Ok(())
+    })
+}
+
 /// Replace the element at `index` in a TOML array at the given key path.
 pub fn replace_in_toml_array(path: &Path, key: &str, index: usize, value: &str) -> anyhow::Result<()> {
     with_locked_doc(path, |doc| {
@@ -570,6 +593,27 @@ mod tests {
         let err = replace_in_toml_array(&path, "sandbox.plugins.bash.permit_rules", 0, "x");
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn test_remove_nested_key_from_inline_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[llm]\ndefault = \"z-default\"\nuse_cases = { chat = \"c\", task = \"a-model\" }\n",
+        )
+        .unwrap();
+        remove_toml_key_optional(&path, "llm.use_cases.task").unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("use_cases = { chat = \"c\""), "{content}");
+        assert!(!content.contains("task"), "{content}");
+        // Repeating the removal and removing from missing parents are no-ops.
+        remove_toml_key_optional(&path, "llm.use_cases.task").unwrap();
+        remove_toml_key_optional(&path, "llm.missing.task").unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("use_cases = { chat = \"c\""), "{content}");
+        assert!(!content.contains("task"), "{content}");
     }
 
     #[test]

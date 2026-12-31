@@ -34,6 +34,10 @@ struct SchemaItem {
     pub source: Option<String>,
     #[serde(default)]
     pub int_range: Option<[i64; 2]>,
+    /// Select option label that represents an unset value. Selecting it
+    /// removes the key from daemon.toml.
+    #[serde(default)]
+    pub unset_option: Option<String>,
 }
 
 fn parse_schema() -> Vec<SchemaItem> {
@@ -201,6 +205,9 @@ pub fn build_config_items(
                 } else {
                     vec![]
                 };
+                if let Some(ref unset) = s.unset_option {
+                    options.insert(0, unset.clone());
+                }
 
                 let current = if under_handler {
                     String::new()
@@ -636,6 +643,12 @@ pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> any
                 let bool_val: bool = change.value.parse().unwrap_or(false);
                 omnish_common::config_edit::set_toml_value_nested_bool(config_path, toml_key, bool_val)?;
             }
+            "select"
+                if item.and_then(|s| s.unset_option.as_deref())
+                    == Some(change.value.as_str()) =>
+            {
+                omnish_common::config_edit::remove_toml_key_optional(config_path, toml_key)?;
+            }
             _ => match item.and_then(|s| s.int_range) {
                 Some(range) => {
                     let label = item.map(|s| s.label.as_str()).unwrap_or(&change.path);
@@ -1062,9 +1075,94 @@ mod tests {
         assert!(schema.iter().any(|s| s.path == "general.proxy.http_proxy"));
         assert!(schema.iter().any(|s| s.path == "general.hotkeys.command_prefix"));
         assert!(schema.iter().any(|s| s.path == "llm.use_cases.completion"));
+        assert!(schema.iter().any(|s| s.path == "llm.use_cases.task"));
         assert!(schema.iter().any(|s| s.path == "llm.backends.__new__" && s.handler.is_some()));
         assert!(schema.iter().any(|s| s.path == "tasks.hourly_summary.enabled"));
         assert!(schema.iter().any(|s| s.path == "tasks.daily_summary.enabled"));
+    }
+
+    #[test]
+    fn test_task_backend_select_follows_global_default() {
+        let path = tmp_cfg(
+            r#"[llm]
+default = "z-default"
+
+[llm.backends.a-model]
+backend_type = "openai-compat"
+model = "m"
+api_key_cmd = "echo k"
+base_url = "http://example.com/v1"
+
+[llm.backends.z-default]
+backend_type = "openai-compat"
+model = "m"
+api_key_cmd = "echo k"
+base_url = "http://example.com/v1"
+"#,
+        );
+        let read_config = || {
+            let content = std::fs::read_to_string(&path).unwrap();
+            toml::from_str::<DaemonConfig>(&content).unwrap()
+        };
+        let select_state = |config: &DaemonConfig| {
+            let (items, _) = build_config_items(config, &[], &[]);
+            let item = items
+                .iter()
+                .find(|i| i.path == "llm.use_cases.task")
+                .expect("task backend item");
+            match &item.kind {
+                ConfigItemKind::Select { options, selected } => {
+                    (options.clone(), *selected)
+                }
+                _ => panic!("expected select"),
+            }
+        };
+
+        let (options, selected) = select_state(&read_config());
+        assert_eq!(options[0], "Follow global default");
+        assert_eq!(selected, 0);
+
+        apply_config_changes(
+            &path,
+            &[ConfigChange {
+                path: "llm.use_cases.task".into(),
+                value: "a-model".into(),
+            }],
+        )
+        .unwrap();
+        let config = read_config();
+        assert_eq!(config.llm.use_cases.get("task").map(String::as_str), Some("a-model"));
+        let (options, selected) = select_state(&config);
+        assert_eq!(selected, options.iter().position(|o| o == "a-model").unwrap());
+
+        apply_config_changes(
+            &path,
+            &[ConfigChange {
+                path: "llm.use_cases.task".into(),
+                value: "Follow global default".into(),
+            }],
+        )
+        .unwrap();
+        let config = read_config();
+        assert!(!config.llm.use_cases.contains_key("task"));
+        let (_, selected) = select_state(&config);
+        assert_eq!(selected, 0);
+
+        // Restoring inheritance is idempotent and follows a changed default.
+        apply_config_changes(
+            &path,
+            &[ConfigChange {
+                path: "llm.use_cases.task".into(),
+                value: "Follow global default".into(),
+            }],
+        )
+        .unwrap();
+        omnish_common::config_edit::set_toml_value_nested(&path, "llm.default", "a-model").unwrap();
+        let config = read_config();
+        assert_eq!(config.llm.default, "a-model");
+        assert!(!config.llm.use_cases.contains_key("task"));
+        let (_, selected) = select_state(&config);
+        assert_eq!(selected, 0);
     }
 
     #[test]
@@ -1149,6 +1247,7 @@ mod tests {
         assert!(items.iter().any(|i| i.path == "general.proxy.http_proxy"));
         assert!(items.iter().any(|i| i.path == "general.hotkeys.command_prefix"));
         assert!(items.iter().any(|i| i.path == "llm.use_cases.completion"));
+        assert!(items.iter().any(|i| i.path == "llm.use_cases.task"));
         assert!(items.iter().any(|i| i.path == "llm.backends.__new__.name"));
         assert!(items.iter().any(|i| i.path == "tasks.hourly_summary.enabled"));
         assert!(items.iter().any(|i| i.path == "tasks.daily_summary.enabled"));

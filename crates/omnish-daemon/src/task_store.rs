@@ -40,6 +40,9 @@ pub struct TaskFileConfig {
     pub prompt: String,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Optional per-task LLM backend override. Unset means the `task` use case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Default for TaskFileConfig {
@@ -50,6 +53,7 @@ impl Default for TaskFileConfig {
             targets: Vec::new(),
             prompt: String::new(),
             timeout_secs: DEFAULT_TASK_TIMEOUT_SECS,
+            model: None,
         }
     }
 }
@@ -82,6 +86,10 @@ impl TaskFileConfig {
         if self.timeout_secs == 0 {
             return Err("timeout_secs must be greater than 0".to_string());
         }
+        self.model = self
+            .model
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty());
         Ok(self)
     }
 }
@@ -408,12 +416,14 @@ mod tests {
             targets: vec!["huan@mbpro".to_string()],
             prompt: "collect status".to_string(),
             timeout_secs: 120,
+            model: Some("task-backend".to_string()),
         };
         let written = write_task_config(dir.path(), "host_health", config).unwrap();
         assert_eq!(written.schedule, "0 0 * * * *");
         let read = read_task_config(dir.path(), "host_health").unwrap();
         assert_eq!(read.targets, vec!["huan@mbpro"]);
         assert_eq!(read.timeout_secs, 120);
+        assert_eq!(read.model.as_deref(), Some("task-backend"));
         let (valid, errors) = load_task_files(dir.path());
         assert_eq!(valid.len(), 1);
         assert!(errors.is_empty());
@@ -425,6 +435,26 @@ mod tests {
     }
 
     #[test]
+    fn task_model_override_is_trimmed_and_empty_clears_override() {
+        let cfg = TaskFileConfig {
+            schedule: "0 * * * *".to_string(),
+            enabled: true,
+            targets: vec!["a@b".to_string()],
+            prompt: "p".to_string(),
+            timeout_secs: 600,
+            model: Some("  task-backend  ".to_string()),
+        };
+        let cfg = cfg.validate_and_normalize("demo").unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("task-backend"));
+
+        let cleared = TaskFileConfig {
+            model: Some("   ".to_string()),
+            ..cfg
+        };
+        assert_eq!(cleared.validate_and_normalize("demo").unwrap().model, None);
+    }
+
+    #[test]
     fn targets_reject_embedded_commas() {
         let cfg = TaskFileConfig {
             schedule: "0 * * * *".to_string(),
@@ -432,6 +462,7 @@ mod tests {
             targets: vec!["test@host,test@second".to_string()],
             prompt: "p".to_string(),
             timeout_secs: 600,
+            model: None,
         };
         assert!(cfg.validate_and_normalize("demo").is_err());
     }

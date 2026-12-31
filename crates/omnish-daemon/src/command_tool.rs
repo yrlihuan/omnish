@@ -119,7 +119,13 @@ fn task_args_have_purge(args: &[String]) -> bool {
         }
         if matches!(
             arg.as_str(),
-            "--schedule" | "--targets" | "--prompt" | "--timeout" | "--timeout-secs" | "--tail"
+            "--schedule"
+                | "--targets"
+                | "--prompt"
+                | "--timeout"
+                | "--timeout-secs"
+                | "--model"
+                | "--tail"
         ) {
             i += 1;
         }

@@ -625,6 +625,7 @@ context_window = 128000
 completion = "local-vllm"
 analysis = "anthropic"
 chat = "anthropic"
+task = "anthropic"
 
 # 可选：Langfuse可观测性集成
 [llm.langfuse]

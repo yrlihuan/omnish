@@ -13,7 +13,7 @@ use omnish_llm::backend::{
     CacheHint, CachedText, ContentBlock, LlmBackend, LlmRequest, StopReason, TaggedMessage,
     TriggerType, UseCase,
 };
-use omnish_llm::factory::SharedLlmBackend;
+use omnish_llm::factory::{MultiBackend, SharedLlmBackend};
 use omnish_protocol::message::{AgentToolCall, AgentToolCancel, AgentToolResult, Message};
 use omnish_transport::rpc_server::PushRegistry;
 use std::collections::{HashMap, HashSet};
@@ -267,6 +267,21 @@ impl ScheduledTask for AgentTask {
     }
 }
 
+/// Resolve the LLM backend for a task run. An explicit task model override
+/// wins; otherwise the `task` use case is used (falling back to the global
+/// default backend when that use case is unset).
+pub fn resolve_task_backend(
+    llm: &MultiBackend,
+    model_override: Option<&str>,
+) -> Result<Arc<dyn LlmBackend>, String> {
+    match model_override.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(name) => llm.get_backend_by_name(name).ok_or_else(|| {
+            format!("task model '{}' is not a configured LLM backend", name)
+        }),
+        None => Ok(llm.get_backend(UseCase::Task)),
+    }
+}
+
 async fn run_agent_task_from_ctx_with_lease(
     ctx: &TaskContext,
     task_name: &str,
@@ -281,6 +296,7 @@ async fn run_agent_task_from_ctx_with_lease(
         task_name,
         &config.prompt,
         &config.targets,
+        config.model.as_deref(),
         &ctx.conv_mgr,
         &ctx.llm_backend,
         &ctx.daemon_config,
@@ -672,6 +688,7 @@ async fn run_agent_task(
     task_name: &str,
     prompt: &str,
     targets: &[String],
+    model_override: Option<&str>,
     conv_mgr: &Arc<ConversationManager>,
     llm_holder: &SharedLlmBackend,
     daemon_config: &Arc<RwLock<DaemonConfig>>,
@@ -700,11 +717,27 @@ async fn run_agent_task(
 
     let multi_backend = llm_holder.read().unwrap().clone();
     let meta = conv_mgr.load_meta(&thread_id);
-    let backend: Arc<dyn LlmBackend> = meta
-        .model
-        .as_ref()
-        .and_then(|name| multi_backend.get_backend_by_name(name))
-        .unwrap_or_else(|| multi_backend.get_backend(UseCase::Chat));
+    let backend: Arc<dyn LlmBackend> = match resolve_task_backend(&multi_backend, model_override) {
+        Ok(backend) => backend,
+        Err(e) => {
+            append_run_log(
+                &daemon.omnish_dir,
+                task_name,
+                &serde_json::json!({
+                    "run_id": run_id,
+                    "task": task_name,
+                    "thread_id": thread_id,
+                    "started_at": started_at,
+                    "ended_at": chrono::Local::now().to_rfc3339(),
+                    "iterations": 0,
+                    "status": "error",
+                    "stop_reason": "model_error",
+                    "error": e,
+                }),
+            );
+            return Err(anyhow::anyhow!(e));
+        }
+    };
     let context_window = if auto_compact && compact_percent > 0 {
         backend.context_window()
     } else {
@@ -874,7 +907,7 @@ async fn run_agent_task(
                 query: None,
                 trigger: TriggerType::Manual,
                 session_ids: vec![],
-                use_case: UseCase::Chat,
+                use_case: UseCase::Task,
                 max_content_chars: backend.max_content_chars(),
                 system_prompt: Some(CachedText {
                     text: system_prompt.clone(),
@@ -1107,7 +1140,7 @@ async fn compact_task_thread(
         )),
         trigger: TriggerType::Manual,
         session_ids: vec![],
-        use_case: UseCase::Chat,
+        use_case: UseCase::Task,
         max_content_chars: backend.max_content_chars(),
         system_prompt: None,
         enable_thinking: Some(false),
@@ -1752,6 +1785,74 @@ mod tests {
         assert!(find_resolved_agent(&agents, &resolved[0]).is_none());
     }
 
+    fn test_multi_backend(task_use_case: Option<&str>) -> MultiBackend {
+        use omnish_common::config::{LlmBackendConfig, LlmConfig};
+        let mut llm = LlmConfig::default();
+        llm.backends.clear();
+        for name in ["chat-backend", "task-backend", "default-backend"] {
+            llm.backends.insert(name.to_string(), LlmBackendConfig {
+                backend_type: "openai-compat".to_string(),
+                model: "gpt-4o".to_string(),
+                api_key_cmd: Some("echo sk-test-key".to_string()),
+                base_url: Some("https://api.openai.com/v1".to_string()),
+                use_proxy: false,
+                context_window: None,
+                max_content_chars: None,
+                supports_vision: None,
+            });
+        }
+        llm.default = "default-backend".to_string();
+        llm.use_cases.clear();
+        llm.use_cases.insert("chat".to_string(), "chat-backend".to_string());
+        if let Some(task) = task_use_case {
+            llm.use_cases.insert("task".to_string(), task.to_string());
+        }
+        MultiBackend::new(&llm, None, None).unwrap()
+    }
+
+    #[test]
+    fn resolve_task_backend_uses_task_use_case_and_override() {
+        let default_fallback = test_multi_backend(None);
+        assert_eq!(
+            resolve_task_backend(&default_fallback, None).unwrap().name(),
+            "default-backend"
+        );
+
+        let with_task = test_multi_backend(Some("task-backend"));
+        assert_eq!(
+            resolve_task_backend(&with_task, None).unwrap().name(),
+            "task-backend"
+        );
+        assert_eq!(
+            resolve_task_backend(&with_task, Some("chat-backend")).unwrap().name(),
+            "chat-backend"
+        );
+        let err = match resolve_task_backend(&with_task, Some("missing")) {
+            Ok(_) => panic!("missing backend should fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("missing"), "{}", err);
+    }
+
+    #[test]
+    fn agent_task_fingerprint_includes_model_override() {
+        let base = TaskFileConfig {
+            schedule: "0 * * * *".to_string(),
+            enabled: true,
+            targets: vec!["test@host".to_string()],
+            prompt: "p".to_string(),
+            timeout_secs: 600,
+            model: None,
+        };
+        let with_model = TaskFileConfig {
+            model: Some("task-backend".to_string()),
+            ..base.clone()
+        };
+        let a = AgentTask::new("demo", base);
+        let b = AgentTask::new("demo", with_model);
+        assert_ne!(a.config_fingerprint(), b.config_fingerprint());
+    }
+
     #[test]
     fn agent_task_fingerprint_preserves_target_boundaries() {
         let base = TaskFileConfig {
@@ -1760,6 +1861,7 @@ mod tests {
             targets: vec!["test@host".to_string(), "test@second".to_string()],
             prompt: "p".to_string(),
             timeout_secs: 600,
+            model: None,
         };
         let merged = TaskFileConfig {
             targets: vec!["test@host,test@second".to_string()],
