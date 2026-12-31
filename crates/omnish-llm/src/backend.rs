@@ -118,6 +118,8 @@ pub enum UseCase {
     Analysis,
     /// Chat mode - conversational interaction
     Chat,
+    /// Scheduled agent task execution
+    Task,
     /// Summarize tool results before feeding back to the conversation
     Summarize,
 }

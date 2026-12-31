@@ -243,6 +243,7 @@ impl MultiBackend {
             UseCase::Completion => "completion",
             UseCase::Analysis => "analysis",
             UseCase::Chat => "chat",
+            UseCase::Task => "task",
             UseCase::Summarize => "summarize",
         };
 
@@ -259,6 +260,7 @@ impl MultiBackend {
             UseCase::Completion => "completion",
             UseCase::Analysis => "analysis",
             UseCase::Chat => "chat",
+            UseCase::Task => "task",
             UseCase::Summarize => "summarize",
         };
 
@@ -436,6 +438,36 @@ mod tests {
             let backend = create_backend("test", &config, None, None).unwrap();
             assert_eq!(backend.context_window(), Some(200_000), "{backend_type}");
         }
+    }
+
+    #[test]
+    fn test_task_use_case_selection_and_default_fallback() {
+        use omnish_common::config::LlmConfig;
+        let mut llm = LlmConfig::default();
+        llm.backends.clear();
+        for name in ["chat-backend", "task-backend", "default-backend"] {
+            llm.backends.insert(name.to_string(), LlmBackendConfig {
+                backend_type: "openai-compat".to_string(),
+                model: "gpt-4o".to_string(),
+                api_key_cmd: Some("echo sk-test-key".to_string()),
+                base_url: Some("https://api.openai.com/v1".to_string()),
+                use_proxy: false,
+                context_window: None,
+                max_content_chars: None,
+                supports_vision: None,
+            });
+        }
+        llm.default = "default-backend".to_string();
+        llm.use_cases.clear();
+        llm.use_cases.insert("chat".to_string(), "chat-backend".to_string());
+
+        let multi = MultiBackend::new(&llm, None, None).unwrap();
+        assert_eq!(multi.get_backend(UseCase::Task).name(), "default-backend");
+
+        llm.use_cases.insert("task".to_string(), "task-backend".to_string());
+        let multi = MultiBackend::new(&llm, None, None).unwrap();
+        assert_eq!(multi.get_backend(UseCase::Task).name(), "task-backend");
+        assert_eq!(multi.get_backend(UseCase::Chat).name(), "chat-backend");
     }
 
     #[test]

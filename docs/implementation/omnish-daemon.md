@@ -1059,7 +1059,7 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 
 **当前模式覆盖的配置项：**
 - 代理设置：`proxy`（HTTP 代理）、`no_proxy`
-- LLM use case 路由：`completion`、`analysis`、`chat` 后端选择（选项从已配置后端动态生成；支持点分隔的后端名如 `provider.model`）
+- LLM use case 路由：`completion`、`analysis`、`chat`、`task` 后端选择（选项从已配置后端动态生成；支持点分隔的后端名如 `provider.model`）。`task` 选项首项为 `Follow global default`，未配置 `llm.use_cases.task` 时选中它，切回该项会删除该键，不写死当前默认后端名称
 - 新增 LLM 后端：`add_backend` 子菜单，首项为 Provider 预设选择器（选项从 `omnish_llm::presets::chat_providers()` 动态生成，"custom" 置顶），选中预设后通过 `ConfigItem.prefills` 自动填充 name、backend_type、model、base_url、context_window；提交时 `provider` 字段被跳过不写入 TOML，纯 `api_key` 输入自动转换为 `api_key_cmd = "echo {key}"`
 - LLM > Auto compact 子菜单（#692）：`Enabled`（toggle，`llm.auto_compact`，默认 true）与 `Threshold (%)`（text，`llm.auto_compact_percent`，默认 90，`int_range = [80, 95]`）
 - 动态项：已存在的后端自动生成编辑条目（`llm.backends.<name>.backend_type/model/api_key_cmd/base_url/use_proxy/context_window/supports_vision`，`supports_vision` 显示为 "Accept images" toggle，未配置时为开）和 Delete 按钮（`llm.backends.<name>._delete`），后端按名称排序以确保 UI 顺序一致。每个后端注册为 `edit_backend` handler 子菜单
@@ -1892,8 +1892,11 @@ no_proxy = "localhost,127.0.0.1"
 - **Chat**: 用户主动发起的聊天查询（`:` 前缀触发）
 - **Completion**: 自动补全请求
 - **Analysis**: 自动触发的错误分析
+- **Task**: 用户 agent 定时任务执行（主 agent loop 与任务 session 压缩）
 
-通过`LlmConfig.use_cases`映射配置不同use case使用不同后端，未配置时回退到默认后端。
+通过`LlmConfig.use_cases`映射配置不同use case使用不同后端，未配置时回退到全局默认后端。`task` use case 未配置时直接回退到 `llm.default`，不回退到 `chat`。
+
+任务模型优先级：任务文件 `~/.omnish/tasks/<name>.toml` 的 `model` > `llm.use_cases.task` > `llm.default`。显式任务级 `model` 指向不存在的后端时，该次运行失败并写入 `status=error`、`stop_reason=model_error` 的运行日志；`llm.use_cases.task` 指向不可用后端时，构建 `MultiBackend` 会记录 warning 并回退到全局默认后端。
 
 ### KV Cache预热
 
@@ -1948,6 +1951,7 @@ cooldown_seconds = 10
 [llm.use_cases]
 completion = "claude-haiku"
 chat = "claude-sonnet"
+task = "claude-sonnet"
 
 [tasks.eviction]
 session_evict_hours = 48

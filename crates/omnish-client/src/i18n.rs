@@ -207,6 +207,8 @@ mod tests {
         init("zh");
         assert_eq!(translate_option("1 day"), "1 天");
         assert_eq!(translate_option("2 weeks"), "2 周");
+        assert_eq!(translate_label("Task backend"), "任务后端");
+        assert_eq!(translate_option("Follow global default"), "跟随全局默认");
         assert_eq!(translate_option("en"), "en"); // language codes have no translation, fall back
         init("ja");
         assert_eq!(translate_option("1 month"), "1 ヶ月");

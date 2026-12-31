@@ -139,6 +139,14 @@ toml_key = "llm.use_cases.chat"
 options_from = "llm.backends"
 
 [[items]]
+path = "llm.use_cases.task"
+label = "Task backend"
+kind = "select"
+toml_key = "llm.use_cases.task"
+options_from = "llm.backends"
+unset_option = "Follow global default"
+
+[[items]]
 path = "llm.use_cases.summarize"
 label = "Summarize backend"
 kind = "select"
