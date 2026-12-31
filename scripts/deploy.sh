@@ -14,6 +14,7 @@
 #
 # Environment variables:
 #   OMNISH_HOME         Override the default directory (~/.omnish)
+#   OMNISH_DEPLOY_VERSION  Prefer this daemon version when cached.
 #   OMNISH_DAEMON_ADDR  Daemon listen address (e.g. "tcp://0.0.0.0:9500" or
 #                       "/path/to/omnish.sock"). When set, deploy.sh probes
 #                       reachable daemon addresses from the remote's POV and
@@ -22,6 +23,7 @@
 # Status markers (stderr, consumed by daemon deploy.rs):
 #   OMNISH_DEPLOY_STATUS: probe_failed <target>
 #   OMNISH_DEPLOY_STATUS: unix_socket  <target>
+#   OMNISH_DEPLOY_STATUS: no_package   <target> <os>-<arch>
 
 set -euo pipefail
 
@@ -191,7 +193,6 @@ configure_remote() {
 [[ ${#CLIENTS[@]} -gt 0 ]] || { info "No clients specified, nothing to deploy."; exit 0; }
 
 UPDATES_DIR="${OMNISH_DIR}/updates"
-[[ -d "$UPDATES_DIR" ]] || error "updates directory not found at $UPDATES_DIR"
 
 parse_daemon_addr
 collect_candidates
@@ -226,14 +227,23 @@ detect_remote_platform() {
     echo "${os}-${arch}"
 }
 
-# Pick the newest package in $UPDATES_DIR/<platform>/ matching
-# omnish-*-<platform>.tar.gz. Echoes the absolute path, empty if none.
+# Prefer the daemon version, then the newest usable cached archive.
+# A missing or empty directory is a cache miss, not a script failure.
 latest_package() {
-    local platform="$1" dir="$UPDATES_DIR/$platform"
+    local platform="$1" dir="$UPDATES_DIR/$1" pkg
     [[ -d "$dir" ]] || return 0
-    ls -1 "$dir"/omnish-*-"${platform}".tar.gz 2>/dev/null \
-        | sort -V \
-        | tail -n 1
+    while IFS= read -r pkg; do
+        [[ -f "$pkg" ]] || continue
+        if gzip -t -- "$pkg" 2>/dev/null; then
+            printf '%s\n' "$pkg"
+            return 0
+        fi
+    done < <(
+        if [[ -n "${OMNISH_DEPLOY_VERSION:-}" ]]; then
+            printf '%s\n' "$dir/omnish-$OMNISH_DEPLOY_VERSION-$platform.tar.gz"
+        fi
+        printf '%s\n' "$dir"/omnish-*-"$platform".tar.gz | sort -Vr
+    )
 }
 
 # ── Deploy to clients ────────────────────────────────────────────────────────
@@ -255,7 +265,7 @@ for client in "${CLIENTS[@]}"; do
     pkg="$(latest_package "$platform")"
     if [[ -z "$pkg" ]]; then
         warn "No update package for ${platform} under ${UPDATES_DIR}/${platform}/"
-        status_marker "no_package ${client}"
+        status_marker "no_package ${client} ${platform}"
         FAILED_COUNT=$((FAILED_COUNT + 1))
         continue
     fi

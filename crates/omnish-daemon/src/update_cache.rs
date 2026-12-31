@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use omnish_common::config::ProxyConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -12,6 +13,30 @@ const TRANSFER_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60
 /// Grace period after daemon startup before responding to UpdateCheck requests.
 /// Gives the daemon time to finish its own update cycle first.
 const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) fn update_client(proxy: &ProxyConfig) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(url) = &proxy.http_proxy {
+        let proxy = reqwest::Proxy::all(url)?
+            .no_proxy(proxy.no_proxy.as_deref().and_then(reqwest::NoProxy::from_string));
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build()?)
+}
+
+// A tagged daemon uses its own GitHub release. Development builds do not
+// have corresponding tags, and custom endpoints must be used as configured.
+fn deploy_release_url(source: &str, version: &str) -> String {
+    if source.starts_with("https://api.github.com/repos/")
+        && version.split('.').count() == 3
+        && version.split('.').all(|part| part.parse::<u64>().is_ok())
+    {
+        if let Some(prefix) = source.strip_suffix("/releases/latest") {
+            return format!("{prefix}/releases/tags/v{version}");
+        }
+    }
+    source.to_owned()
+}
 
 /// Manages the package cache at ~/.omnish/updates/{os}-{arch}/
 pub struct UpdateCache {
@@ -185,10 +210,47 @@ impl UpdateCache {
     }
 
 
+    /// Fill a cache miss on an explicit deploy, independently of the scheduled
+    /// auto-update job. Do not start an upgrade or fall back from a local source
+    /// to a public release.
+    pub(crate) async fn fetch_for_deploy(
+        &self,
+        os: &str,
+        arch: &str,
+        source: &str,
+        proxy: &ProxyConfig,
+    ) -> Result<()> {
+        if self.cached_package(os, arch).is_some() {
+            return Ok(());
+        }
+        let version = omnish_common::VERSION;
+        if source.starts_with("https://") || source.starts_with("http://") {
+            let client = update_client(proxy)?;
+            let url = deploy_release_url(source, version);
+            let platforms = [(os.to_owned(), arch.to_owned())];
+            let (_, _, result) = self.download_from_github(&url, &platforms, &client)
+                .await.pop().context("missing release response")?;
+            result?;
+        } else {
+            self.cache_from_local_dir(Path::new(source), os, arch, Some(version))
+                .with_context(|| format!("reading package directory {source}"))?;
+        }
+        anyhow::ensure!(self.cached_package(os, arch).is_some(),
+            "no valid matching archive in the configured update source");
+        self.scan_updates();
+        Ok(())
+    }
+
     /// Download a platform package from a local directory.
     /// Finds the highest version in the source, then copies it to the cache
     /// (tmp first, then atomic rename).
     pub fn download_from_local_dir(&self, source_dir: &Path, os: &str, arch: &str) -> Result<bool> {
+        self.cache_from_local_dir(source_dir, os, arch, None)
+    }
+
+    fn cache_from_local_dir(
+        &self, source_dir: &Path, os: &str, arch: &str, preferred: Option<&str>,
+    ) -> Result<bool> {
         let suffix = format!("-{}-{}.tar.gz", os, arch);
         // Scan all matching files to find the highest version
         let mut best: Option<(String, PathBuf)> = None;
@@ -197,6 +259,10 @@ impl UpdateCache {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("omnish-") && name.ends_with(&suffix) {
                 if let Some(version) = omnish_common::update::extract_version(&name, os, arch) {
+                    if preferred == Some(version.as_str()) {
+                        best = Some((version, entry.path()));
+                        break;
+                    }
                     let dominated = best.as_ref().is_some_and(|(v, _)| {
                         omnish_common::update::compare_versions(&version, v) != std::cmp::Ordering::Greater
                     });
@@ -220,13 +286,12 @@ impl UpdateCache {
         let filename = source_path.file_name().unwrap().to_string_lossy().to_string();
         let platform_dir = self.platform_dir(os, arch);
         std::fs::create_dir_all(&platform_dir)?;
-        let tmp_path = platform_dir.join(format!(".tmp-{}", filename));
-        std::fs::copy(&source_path, &tmp_path)?;
+        let tmp = tempfile::NamedTempFile::new_in(&platform_dir)?;
+        std::fs::copy(&source_path, tmp.path())?;
         // The source may be a partially-written file (e.g. mid-scp). Validate the
         // copy before publishing it, otherwise a corrupt package gets cached and
         // every later cycle fails to install it.
-        if !omnish_common::update::is_valid_package(&tmp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
+        if !omnish_common::update::is_valid_package(tmp.path()) {
             tracing::warn!(
                 "skipped incomplete update package {} (source likely still being copied)",
                 source_path.display()
@@ -234,7 +299,7 @@ impl UpdateCache {
             return Ok(false);
         }
         let dest = platform_dir.join(&filename);
-        std::fs::rename(&tmp_path, &dest)?;
+        tmp.persist(&dest)?;
         tracing::info!("cached update package: {}", dest.display());
         omnish_common::update::prune_packages(&platform_dir, os, arch, omnish_common::update::MAX_CACHED_PACKAGES);
         Ok(true)
@@ -362,9 +427,9 @@ impl UpdateCache {
                 results.push((os.clone(), arch.clone(), Err(e.into())));
                 continue;
             }
-            let tmp_path = platform_dir.join(format!(".tmp-{}", asset_name));
-
             let dl_result: anyhow::Result<bool> = async {
+                anyhow::ensure!(!asset_name.contains('/'), "invalid release asset name");
+                let tmp = tempfile::NamedTempFile::new_in(&platform_dir)?;
                 let resp = client.get(download_url)
                     .header("User-Agent", "omnish-daemon")
                     .send()
@@ -373,29 +438,20 @@ impl UpdateCache {
                     anyhow::bail!("download HTTP {}", resp.status());
                 }
                 let bytes = resp.bytes().await?;
-                tokio::fs::write(&tmp_path, &bytes).await?;
+                tokio::fs::write(tmp.path(), &bytes).await?;
                 // Reject truncated/corrupt downloads before publishing.
-                if !omnish_common::update::is_valid_package(&tmp_path) {
+                if !omnish_common::update::is_valid_package(tmp.path()) {
                     anyhow::bail!("downloaded package failed integrity check");
                 }
-                // Remove old packages
-                if let Ok(old_entries) = std::fs::read_dir(&platform_dir) {
-                    for old in old_entries.flatten() {
-                        let old_name = old.file_name().to_string_lossy().to_string();
-                        if old_name != format!(".tmp-{}", asset_name) && old_name.ends_with(".tar.gz") {
-                            let _ = std::fs::remove_file(old.path());
-                        }
-                    }
-                }
                 let dest = platform_dir.join(asset_name);
-                std::fs::rename(&tmp_path, &dest)?;
+                tmp.persist(&dest)?;
+                omnish_common::update::prune_packages(
+                    &platform_dir, os, arch, omnish_common::update::MAX_CACHED_PACKAGES,
+                );
                 tracing::info!("cached update package: {}", dest.display());
                 Ok(true)
             }.await;
 
-            if dl_result.is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
             results.push((os.clone(), arch.clone(), dl_result));
         }
 
@@ -415,6 +471,58 @@ mod tests {
         enc.write_all(b"omnish update package").unwrap();
         let bytes = enc.finish().unwrap();
         std::fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn deployment_pins_github_release_and_preserves_custom_sources() {
+        let url = "https://api.github.com/repos/yrlihuan/omnish/releases/latest";
+        assert_eq!(
+            deploy_release_url(url, "0.9.5"),
+            "https://api.github.com/repos/yrlihuan/omnish/releases/tags/v0.9.5"
+        );
+        assert_eq!(deploy_release_url(url, "0.9.5-2-gaabbcc"), url);
+        let custom = "https://mirror.example/releases/latest";
+        assert_eq!(deploy_release_url(custom, "0.9.5"), custom);
+    }
+
+    #[tokio::test]
+    async fn deployment_fetches_matching_asset_and_reports_missing_platform() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = UpdateCache::new(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let release = serde_json::json!({
+            "tag_name": "v1.2.3",
+            "assets": [{
+                "name": "omnish-1.2.3-linux-aarch64.tar.gz",
+                "browser_download_url": format!("{base}/asset"),
+            }]
+        }).to_string().into_bytes();
+        let archive = dir.path().join("archive");
+        write_valid_package(&archive);
+        let bytes = std::fs::read(archive).unwrap();
+        let server = tokio::spawn(async move {
+            for body in [release.clone(), bytes, release] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let proxy = ProxyConfig::default();
+        cache.fetch_for_deploy("linux", "aarch64", &base, &proxy).await.unwrap();
+        assert_eq!(cache.check_update("linux", "aarch64", "1.0.0").as_deref(), Some("1.2.3"));
+        let err = cache.fetch_for_deploy("macos", "aarch64", &base, &proxy).await.unwrap_err();
+        assert!(err.to_string().contains("no valid matching archive"));
+        server.await.unwrap();
     }
 
     #[test]

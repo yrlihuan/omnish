@@ -56,10 +56,7 @@ impl ScheduledTask for AutoUpdateTask {
             let update_cache = update_cache.clone();
             let daemon_config = daemon_config.clone();
             Box::pin(async move {
-                let (proxy, no_proxy) = {
-                    let dc = daemon_config.read().unwrap();
-                    (dc.proxy.http_proxy.clone(), dc.proxy.no_proxy.clone())
-                };
+                let proxy = daemon_config.read().unwrap().proxy.clone();
                 // Phase 0: Download packages from check_url to OMNISH_HOME/updates/
                 // for daemon's own platform + all known client platforms
                 if let Some(ref url) = check_url {
@@ -68,16 +65,7 @@ impl ScheduledTask for AutoUpdateTask {
 
                     if url.starts_with("http://") || url.starts_with("https://") {
                         // GitHub release API
-                        let mut builder = reqwest::Client::builder();
-                        if let Some(ref proxy_url) = proxy {
-                            if let Ok(mut p) = reqwest::Proxy::all(proxy_url) {
-                                if let Some(ref np) = no_proxy {
-                                    p = p.no_proxy(reqwest::NoProxy::from_string(np));
-                                }
-                                builder = builder.proxy(p);
-                            }
-                        }
-                        if let Ok(client) = builder.build() {
+                        if let Ok(client) = crate::update_cache::update_client(&proxy) {
                             let platform_list: Vec<_> = platforms.into_iter().collect();
                             let results = update_cache.download_from_github(url, &platform_list, &client).await;
                             let mut any_updated = false;

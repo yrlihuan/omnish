@@ -1495,12 +1495,13 @@ async fn handle_config_update(
             // Spawn background deploy tasks; results are pushed back as NoticePush.
             if !effects.deploy_targets.is_empty() {
                 let omnish_dir = omnish_common::config::omnish_dir();
-                let listen_addr = ctx.opts.daemon_config.read().unwrap().listen_addr.clone();
+                let config = ctx.opts.daemon_config.read().unwrap();
                 for (target, kind) in effects.deploy_targets {
                     omnish_daemon::deploy::spawn_deploy(
                         omnish_dir.clone(),
                         target,
-                        listen_addr.clone(),
+                        &config,
+                        ctx.update_cache.clone(),
                         ctx.push_registry.clone(),
                         kind,
                     );

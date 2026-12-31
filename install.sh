@@ -84,8 +84,10 @@ normalize_provider() {
 atomic_install() {
     local src="$1" dst="$2"
     local tmp="$(dirname "$dst")/.$(basename "$dst").new.$$"
-    cp -p "$src" "$tmp"
-    mv -f "$tmp" "$dst"
+    if ! cp -p "$src" "$tmp" || ! mv -f "$tmp" "$dst"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 # Probe compatibility safely: older daemons only recognize --version and
@@ -435,6 +437,7 @@ DRY_RUN=false
 UPGRADE=false
 CLIENT_ONLY=false
 VERSION=""
+TAR_FILE=""
 FROM_DIR=""
 SETUP_PLUGIN=""
 for arg in "$@"; do
@@ -547,7 +550,6 @@ elif [[ -z "${EXTRACTED:-}" ]] && [[ -n "$FROM_DIR" ]]; then
     [[ -d "$FROM_DIR" ]] || error "Directory not found: $FROM_DIR"
 
     # Find matching tar.gz files, sort by version (newest first)
-    TAR_FILE=""
     BEST_VERSION=""
     for f in "$FROM_DIR"/omnish-*-${OS}-${ARCH}.tar.gz; do
         [[ -f "$f" ]] || continue
@@ -614,8 +616,9 @@ elif [[ -z "${EXTRACTED:-}" ]]; then
     fi
 
     TAR_URL="https://github.com/${REPO}/releases/download/${VERSION}/omnish-${VERSION#v}-${OS}-${ARCH}.tar.gz"
-    curl -fSL "$TAR_URL" -o "$TMPDIR/omnish.tar.gz" || error "Download failed"
-    tar -xzf "$TMPDIR/omnish.tar.gz" -C "$TMPDIR"
+    TAR_FILE="$TMPDIR/omnish.tar.gz"
+    curl -fSL "$TAR_URL" -o "$TAR_FILE" || error "Download failed"
+    tar -xzf "$TAR_FILE" -C "$TMPDIR"
 
     EXTRACTED=$(find "$TMPDIR" -maxdepth 1 -type d -name 'omnish-*' | head -1)
     [[ -d "$EXTRACTED" ]] || error "Unexpected archive layout"
@@ -699,6 +702,18 @@ if [[ "$DRY_RUN" != true ]]; then
     fi
 
     chmod 700 "$OMNISH_DIR"
+
+    # Keep the original archive for same-platform deployments before cleanup.
+    # Extracted installs have no archive, and client-only installs do not deploy.
+    if [[ "$CLIENT_ONLY" != true && -n "$TAR_FILE" ]]; then
+        cache_dir="$OMNISH_DIR/updates/$OS-$ARCH"
+        cache_file="$cache_dir/omnish-${VERSION#v}-$OS-$ARCH.tar.gz"
+        if mkdir -p "$cache_dir" && atomic_install "$TAR_FILE" "$cache_file"; then
+            info "Cached deployment package: $cache_file"
+        else
+            warn "Could not cache deployment package: $cache_file"
+        fi
+    fi
 fi
 
 # In upgrade mode, skip all interactive configuration

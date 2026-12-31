@@ -299,7 +299,7 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
 **核心字段：**
 - `cache_dir`: `PathBuf` - 缓存根目录（`~/.omnish/updates/`）
 - `latest_versions`: `Mutex<HashMap<(String, String), String>>` - 每个平台的最新缓存版本号（由 `scan_updates()` 刷新）
-- `known_platforms`: `Mutex<HashSet<(String, String)>>` - 已知的客户端平台集合（由 `UpdateCheck` 消息填充）
+- `known_platforms`: `Mutex<HashSet<(String, String)>>` - 已知的客户端平台集合（由 `UpdateCheck` 消息和部署缺包时的远端探测结果填充）
 - `transfer_locks`: `Mutex<HashMap<String, Instant>>` - 每主机传输锁（同一主机 5 分钟冷却期，防止重复下载）
 - `startup_time`: `Instant` - 缓存创建时间（守护进程启动时间）
 
@@ -312,7 +312,8 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
 - `register_platform(os, arch)` - 记录客户端平台（供自动更新任务下载时使用）
 - `scan_updates()` - 扫描 `updates/` 目录刷新每平台最新版本。守护进程启动后每 60 秒定期执行
 - `cache_package(os, arch, version, source)` - 将包文件复制到缓存目录，保留最近 N 个版本
-- `download_from_local_dir(source_dir, os, arch)` - 从本地目录扫描最高版本包并复制到缓存（原子写入：先写 `.tmp-` 再 rename）
+- `fetch_for_deploy(os, arch, source, proxy)` - 客户端首次部署缺包时按需获取对应平台的安装包。GitHub 和本地目录共用自动更新的缓存，先写入独立临时文件，校验 gzip 后原子替换
+- `download_from_local_dir(source_dir, os, arch)` - 从本地目录扫描最高版本包并复制到缓存
 - `download_from_github(api_url, platforms, client)` - 从 GitHub Releases API 下载多平台包到缓存。解析 `tag_name` 提取版本号，匹配 `omnish-{version}-{os}-{arch}.tar.gz` 格式的 asset
 - `try_acquire_transfer(hostname)` - 尝试获取主机传输锁（5 分钟冷却期），返回是否可以继续
 
@@ -1144,7 +1145,10 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 
 `General > Clients` 菜单触发的 one-shot SSH 部署：
 - 守护进程 spawn `~/.omnish/deploy.sh`，目标以 `host` 或 `user@host` 形式传入，并将 `OMNISH_DAEMON_ADDR` 设为监听地址转发给客户端
-- **Arch-aware 分发**：先用 `uname` 在远端探测 `<os>-<arch>`，从 `~/.omnish/updates/` 选出匹配的最新 tarball，scp 后运行 `install.sh --client-only --upgrade`；未缓存对应平台时脚本打印 `no_package` 状态，守护进程映射为错误 `NoticePush`，提示用户等待 auto_update
+- 完整安装或升级时，`install.sh` 将 GitHub 或 `--dir` 提供的原始压缩包保存在 `$OMNISH_HOME/updates/<os>-<arch>/`。仅安装客户端或从已解压目录安装时跳过此步骤
+- `deploy.sh` 通过 SSH 执行 `uname` 探测目标平台，优先使用与 daemon 同版本的包，其次使用该平台的最新可用缓存。脚本校验 gzip 后通过 scp 分发，并在远端执行 `install.sh --client-only --upgrade`
+- 缓存目录缺失、为空或没有有效包时，脚本在修改远端前返回 `no_package <target> <os>-<arch>`。菜单部署会按 `tasks.auto_update.check_url` 补包并重试一次，即使定时更新已关闭也可使用。直接运行脚本只查询缓存
+- 正式版本使用 GitHub Releases 的 `latest` 地址时按 daemon 对应的版本标签取包。开发版本和自定义 HTTP 接口沿用配置地址。本地目录优先选择同版本包，找不到时选最新版本，不回退到公网。更新源为空或获取失败时返回目标平台和失败原因
 - **原子替换**：`atomic_install` 辅助函数通过 `cp -p` 到 sibling tmp + `mv -f` 替换正在运行的 `omnish`/`omnish-plugin`，避免直接覆盖触发 ETXTBSY
 - **首次部署生成 client.toml**：仅在远端没有 `~/.omnish/client.toml` 时，由远端侧枚举候选地址（`hostname -I` 或 `ip addr` 回退；带 FQDN）写入，并将守护进程使用的 ssh target 作为 `client_addr`
 - **失败传播**：`warn()` 写 stderr 以被守护进程捕获；任一目标 ssh-mkdir 或 scp 失败时脚本以 exit 1 结束，守护进程据此推送 Error 级别 `NoticePush`
