@@ -262,15 +262,27 @@ fn get_or_create_array<'a>(
         .ok_or_else(|| anyhow::anyhow!("{} is not an array", leaf))
 }
 
-fn with_locked_doc<F>(path: &Path, f: F) -> anyhow::Result<()>
+/// Exclusive lock shared by all in-process writers of a config file.
+pub struct ConfigFileLock {
+    _file: std::fs::File,
+}
+
+pub fn lock_config_file(path: &Path) -> anyhow::Result<ConfigFileLock> {
+    use fs2::FileExt;
+    let lock_path = path.with_extension("toml.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_exclusive()?;
+    Ok(ConfigFileLock { _file: file })
+}
+
+fn with_unlocked_doc<F>(path: &Path, f: F) -> anyhow::Result<()>
 where
     F: FnOnce(&mut toml_edit::DocumentMut) -> anyhow::Result<()>,
 {
-    use fs2::FileExt;
-    let lock_path = path.with_extension("toml.lock");
-    let lock_file = std::fs::File::create(&lock_path)?;
-    lock_file.lock_exclusive()?;
-
     let content = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
     let mut doc = content.parse::<toml_edit::DocumentMut>()?;
     f(&mut doc)?;
@@ -282,7 +294,12 @@ where
 
 /// Append a string value to a TOML array at the given dot-separated key path.
 pub fn append_to_toml_array(path: &Path, key: &str, value: &str) -> anyhow::Result<()> {
-    with_locked_doc(path, |doc| {
+    let _lock = lock_config_file(path)?;
+    append_to_toml_array_unlocked(path, key, value)
+}
+
+pub fn append_to_toml_array_unlocked(path: &Path, key: &str, value: &str) -> anyhow::Result<()> {
+    with_unlocked_doc(path, |doc| {
         let arr = get_or_create_array(doc, key)?;
         arr.push(value);
         Ok(())
@@ -291,7 +308,12 @@ pub fn append_to_toml_array(path: &Path, key: &str, value: &str) -> anyhow::Resu
 
 /// Remove the element at `index` from a TOML array at the given key path.
 pub fn remove_from_toml_array(path: &Path, key: &str, index: usize) -> anyhow::Result<()> {
-    with_locked_doc(path, |doc| {
+    let _lock = lock_config_file(path)?;
+    remove_from_toml_array_unlocked(path, key, index)
+}
+
+pub fn remove_from_toml_array_unlocked(path: &Path, key: &str, index: usize) -> anyhow::Result<()> {
+    with_unlocked_doc(path, |doc| {
         let arr = get_or_create_array(doc, key)?;
         if index >= arr.len() {
             anyhow::bail!("index {} out of bounds (len={})", index, arr.len());
@@ -303,10 +325,15 @@ pub fn remove_from_toml_array(path: &Path, key: &str, index: usize) -> anyhow::R
 
 /// Remove a nested TOML table (or key) at the given dot-separated key path.
 ///
-/// For example, `remove_toml_table(path, "llm.backends.claude")` removes
-/// the `[llm.backends.claude]` table and all its contents.
+/// For example, `remove_toml_table(path, "llm.backends.claude")` removes the
+/// `[llm.backends.claude]` table and all its contents.
 pub fn remove_toml_table(path: &Path, key: &str) -> anyhow::Result<()> {
-    with_locked_doc(path, |doc| {
+    let _lock = lock_config_file(path)?;
+    remove_toml_table_unlocked(path, key)
+}
+
+pub fn remove_toml_table_unlocked(path: &Path, key: &str) -> anyhow::Result<()> {
+    with_unlocked_doc(path, |doc| {
         let segments = split_key_path(key);
         if segments.is_empty() {
             anyhow::bail!("empty key path");
@@ -325,30 +352,42 @@ pub fn remove_toml_table(path: &Path, key: &str) -> anyhow::Result<()> {
 
 /// Remove a nested key if it exists; missing parent tables or keys are a no-op.
 pub fn remove_toml_key_optional(path: &Path, key: &str) -> anyhow::Result<()> {
-    with_locked_doc(path, |doc| {
-        let segments = split_key_path(key);
-        if segments.is_empty() {
+    let _lock = lock_config_file(path)?;
+    remove_toml_key_optional_unlocked(path, key)
+}
+
+pub fn remove_toml_key_optional_unlocked(path: &Path, key: &str) -> anyhow::Result<()> {
+    with_unlocked_doc(path, |doc| remove_toml_key_in_doc(doc, key))
+}
+
+pub fn remove_toml_key_in_doc(doc: &mut toml_edit::DocumentMut, key: &str) -> anyhow::Result<()> {
+    let segments = split_key_path(key);
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let (parents, leaf) = segments.split_at(segments.len() - 1);
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for seg in parents {
+        let Some(next) = table
+            .get_mut(seg)
+            .and_then(|value| value.as_table_like_mut())
+        else {
             return Ok(());
-        }
-        let (parents, leaf) = segments.split_at(segments.len() - 1);
-        let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
-        for seg in parents {
-            let Some(next) = table
-                .get_mut(seg)
-                .and_then(|value| value.as_table_like_mut())
-            else {
-                return Ok(());
-            };
-            table = next;
-        }
-        table.remove(&leaf[0]);
-        Ok(())
-    })
+        };
+        table = next;
+    }
+    table.remove(&leaf[0]);
+    Ok(())
 }
 
 /// Replace the element at `index` in a TOML array at the given key path.
 pub fn replace_in_toml_array(path: &Path, key: &str, index: usize, value: &str) -> anyhow::Result<()> {
-    with_locked_doc(path, |doc| {
+    let _lock = lock_config_file(path)?;
+    replace_in_toml_array_unlocked(path, key, index, value)
+}
+
+pub fn replace_in_toml_array_unlocked(path: &Path, key: &str, index: usize, value: &str) -> anyhow::Result<()> {
+    with_unlocked_doc(path, |doc| {
         let arr = get_or_create_array(doc, key)?;
         if index >= arr.len() {
             anyhow::bail!("index {} out of bounds (len={})", index, arr.len());

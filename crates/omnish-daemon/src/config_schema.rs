@@ -517,10 +517,38 @@ fn find_handler_for_path<'a>(schema: &'a [SchemaItem], path: &str) -> Option<&'a
 
 /// `plugins.<name>.<key>`: the plugin toggles and parameters that
 /// `build_config_items` generates from plugin metadata, written as-is.
+fn plugin_param_path(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("plugins.")?;
+    let segments = omnish_common::config_edit::split_key_path(rest);
+    if segments.len() == 2 {
+        Some((segments[0].clone(), segments[1].clone()))
+    } else {
+        None
+    }
+}
+
 fn is_plugin_param_path(path: &str) -> bool {
-    path.strip_prefix("plugins.")
-        .map(|rest| omnish_common::config_edit::split_key_path(rest).len() == 2)
-        .unwrap_or(false)
+    plugin_param_path(path).is_some()
+}
+
+/// Supported providers and the legacy default (used when provider is absent)
+/// for provider-aware built-in plugins.
+fn plugin_provider_policy(plugin: &str) -> Option<(&'static [&'static str], &'static str)> {
+    match plugin {
+        "web_search" => Some((&["deepseek", "brave"], "brave")),
+        "web_fetch" => Some((&["deepseek", "jina"], "jina")),
+        _ => None,
+    }
+}
+
+fn read_plugin_config_value(config_path: &Path, plugin: &str, key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(config_path).ok()?;
+    let doc: toml::Value = toml::from_str(&content).ok()?;
+    doc.get("plugins")?
+        .get(plugin)?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Resolve handlers for dynamically-generated config items (not in the TOML schema).
@@ -609,7 +637,21 @@ pub fn changed_tasks(changes: &[ConfigChange]) -> anyhow::Result<std::collection
 
 /// Apply config changes to daemon.toml. Returns side effects (deploys to
 /// spawn, plugins to install) that must be scheduled by the caller.
+/// Apply a batch of changes while holding the destination config lock.
+#[allow(dead_code)]
 pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> anyhow::Result<ConfigSideEffects> {
+    let path = if config_path.try_exists()? {
+        config_path.canonicalize()?
+    } else {
+        config_path.to_path_buf()
+    };
+    let _lock = omnish_common::config_edit::lock_config_file(&path)?;
+    apply_config_changes_unlocked(&path, changes)
+}
+
+/// Apply changes to a caller-owned staged file. The caller must hold the
+/// destination config file lock and validate/commit the staged result.
+pub fn apply_config_changes_unlocked(config_path: &Path, changes: &[ConfigChange]) -> anyhow::Result<ConfigSideEffects> {
     let schema = parse_schema();
 
     let mut generic: Vec<&ConfigChange> = Vec::new();
@@ -629,15 +671,70 @@ pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> any
     // client whose display-path lookup missed used to send the translated
     // labels, which were written as raw keys: daemon.toml got a
     // `["通用"] "语言" = "English"` table from a zh menu.
+    let mut plugin_keys_in_batch: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut normalized_plugin_providers: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut provider_switches: Vec<String> = Vec::new();
+
     for change in &generic {
         if find_schema_item(&schema, &change.path).is_none() && !is_plugin_param_path(&change.path) {
             anyhow::bail!("unknown config path: {}", change.path);
+        }
+        let Some((plugin, key)) = plugin_param_path(&change.path) else {
+            continue;
+        };
+        plugin_keys_in_batch
+            .entry(plugin.clone())
+            .or_default()
+            .insert(key.clone());
+        if key != "provider" {
+            continue;
+        }
+        let Some((supported, legacy_default)) = plugin_provider_policy(&plugin) else {
+            continue;
+        };
+        let normalized = change.value.trim().to_lowercase();
+        if !supported.contains(&normalized.as_str()) {
+            anyhow::bail!(
+                "unsupported provider '{}' for plugin '{}' (supported: {})",
+                change.value,
+                plugin,
+                supported.join(", ")
+            );
+        }
+        let old_raw = read_plugin_config_value(config_path, &plugin, "provider")
+            .unwrap_or_default();
+        let old_normalized = old_raw.trim().to_lowercase();
+        let old_effective = if old_normalized.is_empty() {
+            legacy_default.to_string()
+        } else {
+            old_normalized
+        };
+        if old_effective != normalized && !provider_switches.contains(&plugin) {
+            provider_switches.push(plugin.clone());
+        }
+        normalized_plugin_providers.insert(change.path.clone(), normalized);
+    }
+
+    // Validate all ranged integers before writing so a bad later field cannot
+    // leave an earlier field (e.g. provider) partially applied.
+    for change in &generic {
+        if let Some(item) = find_schema_item(&schema, &change.path) {
+            if let Some(range) = item.int_range {
+                parse_int_in_range(&change.value, range)
+                    .map_err(|e| anyhow::anyhow!("{}: {}", item.label, e))?;
+            }
         }
     }
 
     for change in &generic {
         let item = find_schema_item(&schema, &change.path);
         let toml_key = item.and_then(|s| s.toml_key.as_deref()).unwrap_or(&change.path);
+        let effective_value = normalized_plugin_providers
+            .get(&change.path)
+            .map(String::as_str)
+            .unwrap_or(&change.value);
         let kind = item.map(|s| s.kind.as_str()).unwrap_or_else(|| {
             if change.path.ends_with(".use_proxy")
                 || (change.path.starts_with("plugins.") && change.path.ends_with(".enabled"))
@@ -655,7 +752,7 @@ pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> any
                 if item.and_then(|s| s.unset_option.as_deref())
                     == Some(change.value.as_str()) =>
             {
-                omnish_common::config_edit::remove_toml_key_optional(config_path, toml_key)?;
+                omnish_common::config_edit::remove_toml_key_optional_unlocked(config_path, toml_key)?;
             }
             _ => match item.and_then(|s| s.int_range) {
                 Some(range) => {
@@ -665,9 +762,24 @@ pub fn apply_config_changes(config_path: &Path, changes: &[ConfigChange]) -> any
                     omnish_common::config_edit::set_toml_value_nested_int(config_path, toml_key, n)?;
                 }
                 None => {
-                    omnish_common::config_edit::set_toml_value_nested(config_path, toml_key, &change.value)?;
+                    omnish_common::config_edit::set_toml_value_nested(config_path, toml_key, effective_value)?;
                 }
             },
+        }
+    }
+
+    // Switching provider must not keep the previous provider's key or custom
+    // endpoint. Keys explicitly supplied in the same batch are left intact.
+    for plugin in &provider_switches {
+        for key in ["api_key", "base_url"] {
+            let explicitly_set = plugin_keys_in_batch
+                .get(plugin)
+                .map(|keys| keys.contains(key))
+                .unwrap_or(false);
+            if !explicitly_set {
+                let path = format!("plugins.{}.{}", plugin, key);
+                omnish_common::config_edit::remove_toml_key_optional_unlocked(config_path, &path)?;
+            }
         }
     }
 
@@ -826,7 +938,7 @@ fn handle_add_global_rule(config_path: &Path, changes: &[&ConfigChange]) -> anyh
 
     let rule = format!("{} {} {}", field, operator, value);
     let array_key = format!("sandbox.plugins.{}.permit_rules", plugin);
-    omnish_common::config_edit::append_to_toml_array(config_path, &array_key, &rule)?;
+    omnish_common::config_edit::append_to_toml_array_unlocked(config_path, &array_key, &rule)?;
     Ok(())
 }
 
@@ -841,7 +953,7 @@ fn handle_edit_global_rule(
     let array_key = format!("sandbox.plugins.{}.permit_rules", plugin);
 
     if delete {
-        omnish_common::config_edit::remove_from_toml_array(config_path, &array_key, idx)?;
+        omnish_common::config_edit::remove_from_toml_array_unlocked(config_path, &array_key, idx)?;
         return Ok(());
     }
 
@@ -857,7 +969,7 @@ fn handle_edit_global_rule(
     if value.is_empty() { anyhow::bail!("edit_global_rule: pattern is required"); }
 
     let rule = format!("{} {} {}", field, operator, value);
-    omnish_common::config_edit::replace_in_toml_array(config_path, &array_key, idx, &rule)?;
+    omnish_common::config_edit::replace_in_toml_array_unlocked(config_path, &array_key, idx, &rule)?;
     Ok(())
 }
 
@@ -892,7 +1004,7 @@ fn handle_edit_backend(config_path: &Path, changes: &[&ConfigChange]) -> anyhow:
         .unwrap_or(false);
 
     if delete {
-        omnish_common::config_edit::remove_toml_table(config_path, &backend_path)?;
+        omnish_common::config_edit::remove_toml_table_unlocked(config_path, &backend_path)?;
         return Ok(());
     }
 
@@ -1483,6 +1595,89 @@ base_url = "http://example.com/v1"
             ConfigItemKind::TextInput { value } => assert_eq!(value, "sk-test"),
             _ => panic!("expected TextInput"),
         }
+    }
+
+    #[test]
+    fn test_plugin_provider_switch_resets_key_and_base_url() {
+        let cfg = tmp_cfg(
+            "[plugins.web_search]\nenabled = true\nprovider = \"brave\"\napi_key = \"brave-key\"\nbase_url = \"https://brave.example\"\n",
+        );
+        apply_config_changes(&cfg, &[
+            ConfigChange { path: "plugins.web_search.provider".into(), value: " DeepSeek ".into() },
+        ]).unwrap();
+        let out = std::fs::read_to_string(&cfg).unwrap();
+        let parsed: DaemonConfig = toml::from_str(&out).unwrap();
+        let plugin = &parsed.plugins["web_search"];
+        assert_eq!(plugin.get_string("provider", ""), "deepseek");
+        assert_eq!(plugin.get_opt_string("api_key"), None, "got:\n{out}");
+        assert_eq!(plugin.get_opt_string("base_url"), None, "got:\n{out}");
+        assert!(plugin.get_bool("enabled", false));
+
+        // Supplying a new key and endpoint in the same batch is honored.
+        let cfg = tmp_cfg(
+            "[plugins.web_fetch]\nprovider = \"jina\"\napi_key = \"old\"\nbase_url = \"https://old\"\n",
+        );
+        apply_config_changes(&cfg, &[
+            ConfigChange { path: "plugins.web_fetch.provider".into(), value: "deepseek".into() },
+            ConfigChange { path: "plugins.web_fetch.api_key".into(), value: "new-key".into() },
+            ConfigChange { path: "plugins.web_fetch.base_url".into(), value: "https://new".into() },
+        ]).unwrap();
+        let parsed: DaemonConfig = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let plugin = &parsed.plugins["web_fetch"];
+        assert_eq!(plugin.get_string("api_key", ""), "new-key");
+        assert_eq!(plugin.get_string("base_url", ""), "https://new");
+    }
+
+    #[test]
+    fn test_plugin_legacy_provider_explicit_preserves_config() {
+        for (plugin, legacy) in [("web_search", "brave"), ("web_fetch", "jina")] {
+            let cfg = tmp_cfg(&format!(
+                "[plugins.{plugin}]\napi_key = \"old-key\"\nbase_url = \"https://old.example\"\n"
+            ));
+            apply_config_changes(&cfg, &[
+                ConfigChange { path: format!("plugins.{plugin}.provider"), value: legacy.into() },
+            ]).unwrap();
+            let parsed: DaemonConfig = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            let plugin_cfg = &parsed.plugins[plugin];
+            assert_eq!(plugin_cfg.get_string("provider", ""), legacy);
+            assert_eq!(plugin_cfg.get_string("api_key", ""), "old-key");
+            assert_eq!(plugin_cfg.get_string("base_url", ""), "https://old.example");
+
+            let cfg = tmp_cfg(&format!(
+                "[plugins.{plugin}]\napi_key = \"old-key\"\nbase_url = \"https://old.example\"\n"
+            ));
+            apply_config_changes(&cfg, &[
+                ConfigChange { path: format!("plugins.{plugin}.provider"), value: "deepseek".into() },
+            ]).unwrap();
+            let parsed: DaemonConfig = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            let plugin_cfg = &parsed.plugins[plugin];
+            assert_eq!(plugin_cfg.get_opt_string("api_key"), None, "{plugin}");
+            assert_eq!(plugin_cfg.get_opt_string("base_url"), None, "{plugin}");
+        }
+    }
+
+    #[test]
+    fn test_plugin_provider_validation_rejects_bad_values() {
+        let cfg = tmp_cfg("[plugins.web_fetch]\nprovider = \"jina\"\napi_key = \"old\"\n");
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        for bad in ["DeepSeeek", "", "jina deepseek"] {
+            let err = match apply_config_changes(&cfg, &[
+                ConfigChange { path: "plugins.web_fetch.provider".into(), value: bad.into() },
+            ]) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("{bad}: expected unsupported provider error"),
+            };
+            assert!(err.contains("unsupported provider"), "{bad}: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+        // Case and whitespace normalize to the supported value.
+        apply_config_changes(&cfg, &[
+            ConfigChange { path: "plugins.web_fetch.provider".into(), value: " JINA ".into() },
+        ]).unwrap();
+        let parsed: DaemonConfig =
+            toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed.plugins["web_fetch"].get_string("provider", ""), "jina");
+        assert_eq!(parsed.plugins["web_fetch"].get_string("api_key", ""), "old");
     }
 
     /// Guard test: every config schema path must map to a ConfigSection that

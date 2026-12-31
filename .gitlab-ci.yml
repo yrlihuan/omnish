@@ -18,9 +18,12 @@ test:
   stage: test
   image: docker.nv/ubuntu_2404_runner:latest
   script:
+    - apt-get update -qq && apt-get install -y -qq jq curl >/dev/null 2>&1
     - cargo check --workspace
     - cargo clippy --workspace --all-targets --all-features -- -D warnings
     - cargo test --workspace
+    - cargo build -p omnish-daemon
+    - bash scripts/test_plugin_setup.sh
   rules:
     - if: $CI_COMMIT_TAG
       when: never

@@ -591,6 +591,7 @@ fn apply_tool_input_overrides(
     runtime: &AgentTaskRuntime,
     daemon_config: &Arc<RwLock<DaemonConfig>>,
 ) {
+    runtime.plugin_mgr.strip_configured_params(tool_name, input);
     if let Some(override_params) = runtime.tool_registry.override_params(tool_name) {
         merge_params(input, &override_params);
     }

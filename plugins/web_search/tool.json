@@ -1,6 +1,7 @@
 {
   "plugin_type": "daemon_tool",
   "config_params": [
+    { "name": "provider", "label": "Provider (deepseek or brave)" },
     { "name": "api_key", "label": "API key" },
     { "name": "base_url", "label": "Base URL" }
   ],
@@ -9,7 +10,7 @@
     {
       "name": "web_search",
       "description": [
-        "Search the web using Brave Search API and return results.",
+        "Search the web using the configured provider: DeepSeek Search API (new install default) or Brave Search API (legacy default when provider is unset).",
         "Returns search result titles, URLs, and snippets formatted as markdown.",
         "Use this tool to find up-to-date information beyond your knowledge cutoff.",
         "",
@@ -18,6 +19,7 @@
         "- [Title](URL)",
         "",
         "Usage notes:",
+        "- Provider is configured in [plugins.web_search] (provider = \"deepseek\" or \"brave\")",
         "- Domain filtering supports include and exclude: \"stackoverflow.com,-reddit.com\"",
         "- Prefix a domain with - to exclude it from results"
       ],

@@ -1460,21 +1460,20 @@ async fn save_config_changes(
         return Ok(Default::default());
     }
     let mut mgr = ctx.task_mgr.lock().await;
-    let path = &ctx.opts.config_path;
+    let raw_path = &ctx.opts.config_path;
+    // Keep a symlink to daemon.toml intact when replacing the underlying file.
+    let path = if raw_path.try_exists()? { raw_path.canonicalize()? } else { raw_path.clone() };
+    let _lock = omnish_common::config_edit::lock_config_file(&path)?;
+    let staged = omnish_daemon::task_store::StagedConfig::new(&path)?;
+    let effects = crate::config_schema::apply_config_changes_unlocked(staged.path(), changes)?;
+    let config = crate::config_watcher::read_config(staged.path())?;
     let names = crate::config_schema::changed_tasks(changes)?;
     if names.is_empty() {
-        let effects = crate::config_schema::apply_config_changes(path, changes)?;
-        if let Ok(config) = crate::config_watcher::read_config(path) {
-            *ctx.opts.daemon_config.write().unwrap() = config;
-        }
+        staged.commit()?;
+        *ctx.opts.daemon_config.write().unwrap() = config;
         return Ok(effects);
     }
 
-    // Keep a symlink to daemon.toml intact when replacing the underlying file.
-    let path = if path.try_exists()? { path.canonicalize()? } else { path.clone() };
-    let staged = omnish_daemon::task_store::StagedConfig::new(&path)?;
-    let effects = crate::config_schema::apply_config_changes(staged.path(), changes)?;
-    let config = crate::config_watcher::read_config(staged.path())?;
     for name in &names {
         omnish_daemon::task_mgr::validate_builtin(&config.tasks, name)?;
     }
@@ -2630,6 +2629,7 @@ async fn run_agent_loop(
                         if ptype == Some(PluginType::ClientTool) {
                             // Client-side tool: forward to client for parallel execution
                             let mut merged_input = tc.input.clone();
+                            plugin_mgr.strip_configured_params(&tc.name, &mut merged_input);
                             if let Some(override_params) = tool_registry.override_params(&tc.name) {
                                 merge_tool_params(&mut merged_input, &override_params);
                             }
@@ -2684,6 +2684,7 @@ async fn run_agent_loop(
                         } else {
                             // Daemon-side tool: execute directly
                             let mut merged_input = tc.input.clone();
+                            plugin_mgr.strip_configured_params(&tc.name, &mut merged_input);
                             if let Some(override_params) = tool_registry.override_params(&tc.name) {
                                 merge_tool_params(&mut merged_input, &override_params);
                             }
@@ -6447,6 +6448,62 @@ mod tests {
         save_config_changes(&ctx, &[disable]).await.unwrap();
         assert!(!ctx.task_mgr.lock().await.format_list().contains("auto_update"));
         assert!(!crate::config_watcher::read_config(path).unwrap().tasks["auto_update"].get_bool("enabled", true));
+    }
+
+    #[tokio::test]
+    async fn config_save_is_atomic_for_provider_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_handler_ctx(dir.path()).await;
+        let path = &ctx.opts.config_path;
+        let original = "[plugins.web_fetch]\nprovider = \"deepseek\"\napi_key = \"ds-key\"\nbase_url = \"https://ds.example\"\n";
+        std::fs::write(path, original).unwrap();
+        let config = crate::config_watcher::read_config(path).unwrap();
+        *ctx.opts.daemon_config.write().unwrap() = config;
+
+        // A later invalid field rolls back the provider switch and old-key cleanup.
+        let changes = vec![
+            ConfigChange { path: "plugins.web_fetch.provider".into(), value: "jina".into() },
+            ConfigChange { path: "llm.auto_compact.threshold".into(), value: "99".into() },
+        ];
+        assert!(save_config_changes(&ctx, &changes).await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        {
+            let runtime = ctx.opts.daemon_config.read().unwrap();
+            let plugin = &runtime.plugins["web_fetch"];
+            assert_eq!(plugin.get_string("provider", ""), "deepseek");
+            assert_eq!(plugin.get_string("api_key", ""), "ds-key");
+            assert_eq!(plugin.get_string("base_url", ""), "https://ds.example");
+        }
+
+        // Success commits the provider switch and cleanup together.
+        save_config_changes(&ctx, &[
+            ConfigChange { path: "plugins.web_fetch.provider".into(), value: "jina".into() },
+        ]).await.unwrap();
+        let parsed: omnish_common::config::DaemonConfig =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let plugin = &parsed.plugins["web_fetch"];
+        assert_eq!(plugin.get_string("provider", ""), "jina");
+        assert_eq!(plugin.get_opt_string("api_key"), None);
+        assert_eq!(plugin.get_opt_string("base_url"), None);
+        {
+            let runtime = ctx.opts.daemon_config.read().unwrap();
+            let plugin = &runtime.plugins["web_fetch"];
+            assert_eq!(plugin.get_string("provider", ""), "jina");
+            assert_eq!(plugin.get_opt_string("api_key"), None);
+        }
+
+        // Provider switch plus new key/base_url in one batch keeps the new values.
+        save_config_changes(&ctx, &[
+            ConfigChange { path: "plugins.web_fetch.provider".into(), value: "deepseek".into() },
+            ConfigChange { path: "plugins.web_fetch.api_key".into(), value: "new-key".into() },
+            ConfigChange { path: "plugins.web_fetch.base_url".into(), value: "https://new.example".into() },
+        ]).await.unwrap();
+        let parsed: omnish_common::config::DaemonConfig =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let plugin = &parsed.plugins["web_fetch"];
+        assert_eq!(plugin.get_string("provider", ""), "deepseek");
+        assert_eq!(plugin.get_string("api_key", ""), "new-key");
+        assert_eq!(plugin.get_string("base_url", ""), "https://new.example");
     }
 
     #[tokio::test]

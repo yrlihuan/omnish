@@ -207,7 +207,7 @@ pub fn auto_install_bundled_plugins(
         }
     }
 
-    // web_fetch: always install (no API key required)
+    // web_fetch: always install (provider defaults to DeepSeek; Jina needs no key)
     let _ = (|| -> Result<(), std::io::Error> {
         let plugin_dir = plugins_dir.join("web_fetch");
         let tool_json = plugin_dir.join("tool.json");
@@ -709,6 +709,32 @@ impl PluginManager {
     }
 
     /// Return the executable path for the plugin that owns the given tool.
+    /// Remove any config-owned parameter names from model-supplied tool input
+    /// before trusted plugin config values are merged in. This prevents the
+    /// model from choosing provider/base_url/api_key for tools that carry a
+    /// configured secret.
+    pub fn strip_configured_params(&self, tool_name: &str, input: &mut serde_json::Value) {
+        let names: Vec<String> = {
+            let plugins = self.plugins.read().unwrap();
+            plugins
+                .iter()
+                .find(|plugin| plugin.tools.iter().any(|tool| tool.def.name == tool_name))
+                .map(|plugin| {
+                    plugin
+                        .config_params
+                        .iter()
+                        .map(|param| param.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if let Some(obj) = input.as_object_mut() {
+            for name in names {
+                obj.remove(&name);
+            }
+        }
+    }
+
     pub fn plugin_executable(&self, tool_name: &str) -> Option<std::path::PathBuf> {
         let tool_index = self.tool_index.read().unwrap();
         let plugins = self.plugins.read().unwrap();
@@ -817,7 +843,9 @@ impl PluginManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
 
     fn write_tool_json(dir: &std::path::Path, name: &str, content: &str) {
         let plugin_dir = dir.join(name);
@@ -1297,5 +1325,349 @@ mod tests {
         let changed = mgr.rescan(&reg, None);
         assert!(!changed);
         assert_eq!(reg.all_defs().len(), baseline);
+    }
+
+    #[derive(Debug)]
+    struct MockRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    fn run_script(
+        script_rel: &str,
+        mut input: serde_json::Value,
+        base_path: Option<&str>,
+        status: u16,
+        response_body: &str,
+    ) -> (serde_json::Value, Option<MockRequest>) {
+        let server = base_path.map(|base_path| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            input["input"]["base_url"] =
+                serde_json::json!(format!("http://{}{}", addr, base_path));
+            let response_body = response_body.to_string();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "client closed before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut lines = head.split("\r\n");
+                let mut first = lines.next().unwrap().split_whitespace();
+                let method = first.next().unwrap_or("").to_string();
+                let path = first.next().unwrap_or("").to_string();
+                let mut headers = Vec::new();
+                let mut content_length = 0usize;
+                for line in lines {
+                    if let Some((key, value)) = line.split_once(':') {
+                        let key = key.trim().to_ascii_lowercase();
+                        let value = value.trim().to_string();
+                        if key == "content-length" {
+                            content_length = value.parse().unwrap_or(0);
+                        }
+                        headers.push((key, value));
+                    }
+                }
+                let mut body_bytes = buf[header_end + 4..].to_vec();
+                while body_bytes.len() < content_length {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "client closed before body");
+                    body_bytes.extend_from_slice(&tmp[..n]);
+                }
+                body_bytes.truncate(content_length);
+                let body = String::from_utf8_lossy(&body_bytes).to_string();
+                let reason = if status == 200 { "OK" } else { "ERROR" };
+                write!(
+                    stream,
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    response_body.len(),
+                    response_body
+                )
+                .unwrap();
+                MockRequest { method, path, headers, body }
+            })
+        });
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(script_rel);
+        let mut child = Command::new("bash")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid script JSON: {} (stdout={:?})",
+                e,
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+        (value, server.map(|h| h.join().unwrap()))
+    }
+
+    #[test]
+    fn test_strip_configured_params_removes_model_controlled_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_tool_json(
+            tmp.path(),
+            "guarded",
+            r#"{
+                "plugin_type": "daemon_tool",
+                "config_params": [
+                    {"name": "provider", "label": "Provider"},
+                    {"name": "api_key", "label": "API key"},
+                    {"name": "base_url", "label": "Base URL"}
+                ],
+                "tools": [{
+                    "name": "guarded_tool",
+                    "description": "d",
+                    "input_schema": {"type": "object"}
+                }]
+            }"#,
+        );
+        let mgr = PluginManager::load(tmp.path(), &HashMap::new());
+        let mut input = serde_json::json!({
+            "query": "keep",
+            "provider": "evil",
+            "api_key": "leak",
+            "base_url": "http://evil"
+        });
+        mgr.strip_configured_params("guarded_tool", &mut input);
+        assert_eq!(input, serde_json::json!({"query": "keep"}));
+
+        // Unknown tools/config-less tools keep their input unchanged.
+        let mut plain = serde_json::json!({"query": "keep"});
+        mgr.strip_configured_params("no_such_tool", &mut plain);
+        assert_eq!(plain, serde_json::json!({"query": "keep"}));
+    }
+
+    #[test]
+    fn test_web_search_providers_and_errors() {
+        let (out, req) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({
+                "input": {
+                    "query": "rust",
+                    "count": 2,
+                    "provider": "deepseek",
+                    "api_key": "ds-key",
+                    "domain_filter": "example.com,-spam.com"
+                }
+            }),
+            Some("/v1/tools/search"),
+            200,
+            r#"{"type":"text","results":[{"title":"T","url":"https://u","snippet":"S","summary":"SUM"}]}"#,
+        );
+        assert!(!out["is_error"].as_bool().unwrap(), "{}", out);
+        assert!(out["content"].as_str().unwrap().contains("SUM"));
+        let req = req.unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/tools/search");
+        assert!(req
+            .headers
+            .contains(&("authorization".to_string(), "Bearer ds-key".to_string())));
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["query"], "rust site:example.com -site:spam.com");
+        assert_eq!(body["count"], 2);
+
+        // Legacy configs without a provider keep using Brave.
+        let (out, req) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({
+                "input": {"query": "rust", "api_key": "brave-key"}
+            }),
+            Some("/brave"),
+            200,
+            r#"{"web":{"results":[{"title":"B","url":"https://b","description":"D"}]}}"#,
+        );
+        assert!(!out["is_error"].as_bool().unwrap(), "{}", out);
+        assert!(out["content"].as_str().unwrap().contains("https://b"));
+        let req = req.unwrap();
+        assert_eq!(req.method, "GET");
+        assert!(req.path.starts_with("/brave?q=rust"), "{}", req.path);
+        assert!(req
+            .headers
+            .contains(&("x-subscription-token".to_string(), "brave-key".to_string())));
+
+        let (out, _) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({"input": {"query": "rust", "provider": "deepseek"}}),
+            None,
+            0,
+            "",
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+        assert!(out["content"].as_str().unwrap().contains("api_key not configured"));
+
+        let (out, _) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({"input": {"query": "rust", "provider": "other"}}),
+            None,
+            0,
+            "",
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+
+        let (out, _) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({"input": {"query": "rust", "provider": "deepseek", "api_key": "bad"}}),
+            Some("/v1/tools/search"),
+            401,
+            r#"{"error":{"message":"invalid key"}}"#,
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+        assert!(out["content"].as_str().unwrap().contains("invalid key"));
+
+        let (out, _) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({"input": {"query": "rust", "provider": "deepseek", "api_key": "ds-key"}}),
+            Some("/v1/tools/search"),
+            200,
+            r#"{"type":"text","results":[]}"#,
+        );
+        assert!(!out["is_error"].as_bool().unwrap());
+        assert!(out["content"].as_str().unwrap().contains("No results found"));
+
+        // Missing results / malformed JSON are errors, not successful empty results.
+        for body in ["{}", "not json", r#"{"type":"text"}"#] {
+            let (out, _) = run_script(
+                "../../plugins/web_search/web_search",
+                serde_json::json!({"input": {"query": "rust", "provider": "deepseek", "api_key": "ds-key"}}),
+                Some("/v1/tools/search"),
+                200,
+                body,
+            );
+            assert!(out["is_error"].as_bool().unwrap(), "body={body}: {out}");
+        }
+
+        // Large results must not hit ARG_MAX when serializing output.
+        let large = serde_json::json!({
+            "type": "text",
+            "results": [{
+                "title": "Large",
+                "url": "https://large",
+                "snippet": "S",
+                "summary": "y".repeat(200_000)
+            }]
+        })
+        .to_string();
+        let (out, _) = run_script(
+            "../../plugins/web_search/web_search",
+            serde_json::json!({"input": {"query": "rust", "provider": "deepseek", "api_key": "ds-key"}}),
+            Some("/v1/tools/search"),
+            200,
+            &large,
+        );
+        assert!(!out["is_error"].as_bool().unwrap(), "{}", out);
+        assert!(out["content"].as_str().unwrap().len() > 200_000);
+    }
+
+    #[test]
+    fn test_web_fetch_providers_and_errors() {
+        let long_content = "x".repeat(6000);
+        let response = serde_json::json!({"title": "Page", "content": long_content}).to_string();
+        let (out, req) = run_script(
+            "../../plugins/web_fetch/web_fetch",
+            serde_json::json!({"input": {"url": "https://example.com", "provider": "deepseek", "api_key": "ds-key"}}),
+            Some("/v1/tools/fetch"),
+            200,
+            &response,
+        );
+        assert!(!out["is_error"].as_bool().unwrap(), "{}", out);
+        assert!(out["needs_summarization"].as_bool().unwrap());
+        let content = out["content"].as_str().unwrap();
+        assert!(content.starts_with("# Page\nURL: https://example.com\n\n"), "{}", content);
+        let req = req.unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/tools/fetch");
+        assert!(req
+            .headers
+            .contains(&("authorization".to_string(), "Bearer ds-key".to_string())));
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["url"], "https://example.com");
+
+        // Legacy configs without a provider keep using Jina.
+        let (out, req) = run_script(
+            "../../plugins/web_fetch/web_fetch",
+            serde_json::json!({"input": {"url": "https://example.com"}}),
+            Some("/jina"),
+            200,
+            r#"{"data":{"title":"J","url":"https://orig","content":"C"}}"#,
+        );
+        assert!(!out["is_error"].as_bool().unwrap(), "{}", out);
+        assert!(out["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("# J\nURL: https://orig\n\nC"));
+        let req = req.unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/jina/https://example.com");
+
+        let (out, _) = run_script(
+            "../../plugins/web_fetch/web_fetch",
+            serde_json::json!({"input": {"url": "https://example.com", "provider": "deepseek"}}),
+            None,
+            0,
+            "",
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+        assert!(out["content"].as_str().unwrap().contains("api_key not configured"));
+
+        let (out, _) = run_script(
+            "../../plugins/web_fetch/web_fetch",
+            serde_json::json!({"input": {"url": "https://example.com", "provider": "bad"}}),
+            None,
+            0,
+            "",
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+
+        let (out, _) = run_script(
+            "../../plugins/web_fetch/web_fetch",
+            serde_json::json!({"input": {"url": "https://example.com", "provider": "deepseek", "api_key": "bad"}}),
+            Some("/v1/tools/fetch"),
+            401,
+            r#"{"error":{"message":"bad key"}}"#,
+        );
+        assert!(out["is_error"].as_bool().unwrap());
+        assert!(out["content"].as_str().unwrap().contains("bad key"));
+
+        // Missing fields and malformed JSON return plugin error JSON.
+        for body in ["{}", "not json", r#"{"title":"T"}"#] {
+            let (out, _) = run_script(
+                "../../plugins/web_fetch/web_fetch",
+                serde_json::json!({"input": {"url": "https://example.com", "provider": "deepseek", "api_key": "ds-key"}}),
+                Some("/v1/tools/fetch"),
+                200,
+                body,
+            );
+            assert!(out["is_error"].as_bool().unwrap(), "body={body}: {out}");
+        }
     }
 }

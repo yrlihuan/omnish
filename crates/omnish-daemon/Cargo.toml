@@ -27,6 +27,8 @@ tokio-cron-scheduler = "0.13"
 croner = "2.2"
 uuid = { workspace = true }
 toml = "0.8"
+toml_edit = "0.22"
+sha2 = "0.10"
 reqwest = { workspace = true }
 tempfile = "3"
 tar = "0.4"

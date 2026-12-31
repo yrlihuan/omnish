@@ -19,8 +19,19 @@ use std::sync::Arc;
 const EXIT_RESTART: i32 = 42;
 
 fn main() {
+    if let Some(mode) = std::env::args().nth(1) {
+        if mode == "--plugin-config-read" || mode == "--plugin-config-write" {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if let Err(e) = omnish_daemon::plugin_config_edit::run_cli(&args) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("omnish-daemon {}", omnish_common::VERSION);
+        println!("omnish-daemon {} (plugin-config-edit)", omnish_common::VERSION);
         return;
     }
 
