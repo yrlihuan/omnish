@@ -33,6 +33,7 @@ pub mod hourly_summary;
 pub mod plugin;
 pub mod plugin_bundle;
 pub mod plugin_bundle_task;
+pub mod plugin_config_edit;
 pub mod plugin_install;
 pub mod session_mgr;
 pub mod task_mgr;

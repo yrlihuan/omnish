@@ -39,6 +39,29 @@ set -euo pipefail
 OMNISH_DIR="${OMNISH_HOME:-${HOME}/.omnish}"
 BIN_DIR="${OMNISH_DIR}/bin"
 DEPLOYED_CLIENTS=()
+SETUP_TMP_DIRS=()
+SCRIPT_TMPDIR=""
+
+cleanup_temp_dirs() {
+    local d
+    if [[ ${#SETUP_TMP_DIRS[@]} -gt 0 ]]; then
+        for d in "${SETUP_TMP_DIRS[@]}"; do
+            if [[ -n "$d" ]]; then
+                rm -rf -- "$d" 2>/dev/null || true
+            fi
+        done
+    fi
+    SETUP_TMP_DIRS=()
+    if [[ -n "${SCRIPT_TMPDIR:-}" ]]; then
+        rm -rf -- "$SCRIPT_TMPDIR" 2>/dev/null || true
+        SCRIPT_TMPDIR=""
+    fi
+}
+
+trap cleanup_temp_dirs EXIT
+trap 'cleanup_temp_dirs; exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -46,6 +69,12 @@ info()  { printf '\033[1;34m[omnish]\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33mWARN:\033[0m %s\n' "$*"; }
 error() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 ask()   { printf '\033[1;32m?\033[0m %s ' "$1" >&2; read -r REPLY </dev/tty; }
+ask_secret() { printf '\033[1;32m?\033[0m %s ' "$1" >&2; read -rs REPLY </dev/tty; printf '\n' >&2; }
+
+# Trim surrounding whitespace and lowercase a provider name.
+normalize_provider() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
 
 # Atomically install a file into place. Writes to a sibling tmp file then
 # rename(2)s over the destination - avoids both the window where no binary
@@ -59,36 +88,46 @@ atomic_install() {
     mv -f "$tmp" "$dst"
 }
 
-# Write or replace a [plugins.<name>] section in a TOML file
-patch_toml_section() {
-    local toml_file="$1"
-    local plugin_name="$2"
-    local -n values=$3
-    local section_header="[plugins.$plugin_name]"
-
-    # Remove existing section if present (from header to next [section] or EOF)
-    if grep -q "^\[plugins\.$plugin_name\]" "$toml_file"; then
-        sed -i "/^\[plugins\.$plugin_name\]/,/^\[/{/^\[plugins\.$plugin_name\]/d;/^\[/!d}" "$toml_file"
+# Probe compatibility safely: older daemons only recognize --version and
+# would start the server for unknown flags such as --plugin-config-read.
+daemon_supports_plugin_config() {
+    local candidate="$1"
+    local version_output
+    if ! version_output=$("$candidate" --version 2>/dev/null); then
+        return 1
     fi
+    [[ "$version_output" == *"plugin-config-edit"* ]]
+}
 
-    # Also remove commented-out section and its commented keys (including blank lines)
-    if grep -q "^# *\[plugins\.$plugin_name\]" "$toml_file"; then
-        sed -i "/^# *\[plugins\.$plugin_name\]/,/^[^#$]/{/^# *\[plugins\.$plugin_name\]/d;/^# /d}" "$toml_file"
+# Locate a compatible omnish-daemon for semantic TOML plugin config edits.
+find_daemon_bin() {
+    if [[ -n "${OMNISH_DAEMON_BIN:-}" ]]; then
+        if [[ -x "$OMNISH_DAEMON_BIN" ]] && daemon_supports_plugin_config "$OMNISH_DAEMON_BIN"; then
+            printf '%s' "$OMNISH_DAEMON_BIN"
+            return 0
+        fi
+        return 1
     fi
-
-    # Append new section
-    {
-        echo ""
-        echo "$section_header"
-        for key in "${!values[@]}"; do
-            if [[ -n "${values[$key]}" ]]; then
-                # Escape backslashes and double quotes for TOML string values
-                local escaped="${values[$key]//\\/\\\\}"
-                escaped="${escaped//\"/\\\"}"
-                echo "$key = \"$escaped\""
-            fi
-        done
-    } >> "$toml_file"
+    local candidates=()
+    local script_dir=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)
+    fi
+    candidates+=("$BIN_DIR/omnish-daemon")
+    if [[ -n "$script_dir" ]]; then
+        candidates+=("$script_dir/target/release/omnish-daemon" "$script_dir/target/debug/omnish-daemon")
+    fi
+    if command -v omnish-daemon >/dev/null 2>&1; then
+        candidates+=("$(command -v omnish-daemon)")
+    fi
+    local candidate
+    for candidate in "${candidates[@]}"; do
+        if [[ -x "$candidate" ]] && daemon_supports_plugin_config "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Run interactive setup for a plugin using its setup.json manifest
@@ -107,27 +146,131 @@ setup_plugin() {
         return 1
     fi
 
+    local daemon_bin
+    if ! daemon_bin=$(find_daemon_bin); then
+        warn "Compatible omnish-daemon binary not found (upgrade required), skipping setup for $plugin_name"
+        info "Run install.sh --setup-plugin=$plugin_name after installing omnish"
+        return 1
+    fi
+
     echo ""
     info "Setting up plugin: $plugin_name"
 
     local param_count
     param_count=$(jq '.params | length' "$setup_file")
 
-    # Collect values
+    local provider_param legacy_default
+    provider_param=$(jq -r '.provider_param // empty' "$setup_file")
+    legacy_default=$(normalize_provider "$(jq -r '.legacy_default // empty' "$setup_file")")
+
+    local existing_json="{}"
+    local existing_exists=false existing_provider="" existing_api_key="" existing_version="missing"
+    if [[ -f "$daemon_toml" ]]; then
+        if ! existing_json=$("$daemon_bin" --plugin-config-read "$daemon_toml" "$plugin_name" 2>/dev/null); then
+            warn "Failed to parse $daemon_toml, skipping setup for $plugin_name"
+            return 1
+        fi
+        existing_exists=$(printf '%s' "$existing_json" | jq -r '.exists // false')
+        existing_version=$(printf '%s' "$existing_json" | jq -r '.version // "missing"')
+        existing_provider=$(normalize_provider "$(printf '%s' "$existing_json" | jq -r '.values.provider // empty')")
+        existing_api_key=$(printf '%s' "$existing_json" | jq -r '.values.api_key // empty')
+    fi
+
+    local old_effective_provider=""
+    if [[ -n "$provider_param" ]]; then
+        if [[ -n "$existing_provider" ]]; then
+            old_effective_provider="$existing_provider"
+        elif [[ "$existing_exists" == true ]]; then
+            old_effective_provider="$legacy_default"
+        fi
+    fi
+
+    local provider_changed=false
     declare -A PARAM_VALUES
+    declare -A PARAM_SECRET
     for ((i = 0; i < param_count; i++)); do
-        local name prompt required default_val
+        local name prompt required default_val secret
         name=$(jq -r ".params[$i].name" "$setup_file")
         prompt=$(jq -r ".params[$i].prompt" "$setup_file")
         required=$(jq -r ".params[$i].required // false" "$setup_file")
         default_val=$(jq -r ".params[$i].default // empty" "$setup_file")
+        secret=$(jq -r ".params[$i].secret // false" "$setup_file")
+        PARAM_SECRET[$name]="$secret"
 
-        if [[ -n "$default_val" ]]; then
-            ask "$prompt [$default_val]:"
-            PARAM_VALUES[$name]="${REPLY:-$default_val}"
+        local effective_default="$default_val"
+        if [[ -n "$provider_param" && "$name" == "$provider_param" ]]; then
+            if [[ -n "$existing_provider" ]]; then
+                effective_default="$existing_provider"
+            elif [[ "$existing_exists" == true && -n "$legacy_default" ]]; then
+                effective_default="$legacy_default"
+            fi
+        fi
+
+        local prompt_param prompt_value prompt_override
+        prompt_param=$(jq -r ".params[$i].prompt_by.param // empty" "$setup_file")
+        if [[ -n "$prompt_param" ]]; then
+            prompt_value="${PARAM_VALUES[$prompt_param]:-}"
+            prompt_override=$(jq -r --arg key "$prompt_value" ".params[$i].prompt_by.values[\$key] // empty" "$setup_file")
+            if [[ -n "$prompt_override" ]]; then
+                prompt="$prompt_override"
+            fi
+        fi
+
+        local existing_fallback=""
+        if [[ "$name" == "api_key" && "$existing_exists" == true \
+            && "$provider_changed" != true && -n "$existing_api_key" ]]; then
+            existing_fallback="$existing_api_key"
+        fi
+
+        if [[ "$secret" == "true" ]]; then
+            if [[ -n "$existing_fallback" ]]; then
+                prompt="$prompt (leave empty to keep current)"
+            else
+                local hint_param hint_value hint_override
+                hint_param=$(jq -r ".params[$i].prompt_hint_by.param // empty" "$setup_file")
+                if [[ -n "$hint_param" ]]; then
+                    hint_value="${PARAM_VALUES[$hint_param]:-}"
+                    hint_override=$(jq -r --arg key "$hint_value" ".params[$i].prompt_hint_by.values[\$key] // empty" "$setup_file")
+                    if [[ -n "$hint_override" ]]; then
+                        prompt="$prompt ($hint_override)"
+                    fi
+                fi
+            fi
+            ask_secret "$prompt:"
+            if [[ -n "$existing_fallback" ]]; then
+                PARAM_VALUES[$name]="${REPLY:-$existing_fallback}"
+            else
+                PARAM_VALUES[$name]="$REPLY"
+            fi
+        elif [[ -n "$effective_default" ]]; then
+            ask "$prompt [$effective_default]:"
+            PARAM_VALUES[$name]="${REPLY:-$effective_default}"
         else
             ask "$prompt:"
             PARAM_VALUES[$name]="$REPLY"
+        fi
+
+        # Parameters with choices are tokenized options (e.g. provider):
+        # normalize whitespace/case and validate before required_when checks.
+        local choices_count
+        choices_count=$(jq ".params[$i].choices // [] | length" "$setup_file")
+        if [[ "$choices_count" -gt 0 ]]; then
+            PARAM_VALUES[$name]=$(normalize_provider "${PARAM_VALUES[$name]}")
+            if ! jq -e --arg value "${PARAM_VALUES[$name]}" \
+                ".params[$i].choices | index(\$value) != null" "$setup_file" >/dev/null; then
+                local supported
+                supported=$(jq -r ".params[$i].choices | join(\", \")" "$setup_file")
+                warn "Unsupported value '${PARAM_VALUES[$name]}' for '$name' (supported: $supported), skipping $plugin_name"
+                info "Run install.sh --setup-plugin=$plugin_name to configure later"
+                return 1
+            fi
+        fi
+
+        if [[ -n "$provider_param" && "$name" == "$provider_param" ]]; then
+            if [[ -n "$old_effective_provider" && "$old_effective_provider" != "${PARAM_VALUES[$name]}" ]]; then
+                provider_changed=true
+                info "Provider changed from $old_effective_provider to ${PARAM_VALUES[$name]}; previous api_key/base_url will not be reused"
+            fi
         fi
 
         if [[ "$required" == "true" ]] && [[ -z "${PARAM_VALUES[$name]}" ]]; then
@@ -135,14 +278,121 @@ setup_plugin() {
             info "Run install.sh --setup-plugin=$plugin_name to configure later"
             return 1
         fi
+
+        # Conditional requirement, e.g. api_key required only when provider=deepseek.
+        local required_when_count
+        required_when_count=$(jq ".params[$i].required_when // {} | length" "$setup_file")
+        if [[ "$required_when_count" -gt 0 ]]; then
+            local conditions_met="true"
+            local cond_key="" cond_value=""
+            local -a cond_keys=()
+            mapfile -t cond_keys < <(jq -r ".params[$i].required_when | keys[]" "$setup_file")
+            for cond_key in "${cond_keys[@]}"; do
+                cond_value=$(jq -r ".params[$i].required_when[\"$cond_key\"]" "$setup_file")
+                if [[ "$cond_key" == "$provider_param" ]]; then
+                    cond_value=$(normalize_provider "$cond_value")
+                fi
+                if [[ "${PARAM_VALUES[$cond_key]:-}" != "$cond_value" ]]; then
+                    conditions_met="false"
+                    break
+                fi
+            done
+            if [[ "$conditions_met" == "true" && -z "${PARAM_VALUES[$name]}" ]]; then
+                warn "Parameter '$name' is required when $cond_key='$cond_value', skipping $plugin_name"
+                info "Run install.sh --setup-plugin=$plugin_name to configure later"
+                return 1
+            fi
+        fi
     done
 
-    # Write [plugins.<plugin_name>] section to daemon.toml
-    patch_toml_section "$daemon_toml" "$plugin_name" PARAM_VALUES
+    # Update only the target plugin keys with TOML semantics via the Rust
+    # editor. Existing unrelated fields stay untouched; switching providers
+    # removes the old provider's key/base_url in the same atomic update.
+    # Secrets are passed through temp files/stdin, never jq argv.
+    local write_tmp
+    if ! write_tmp=$(mktemp -d); then
+        warn "Failed to create temp dir, skipping $plugin_name"
+        return 1
+    fi
+    SETUP_TMP_DIRS+=("$write_tmp")
+    local set_file="$write_tmp/set.json"
+    local remove_file="$write_tmp/remove.json"
+    local value_file="$write_tmp/value"
+    local next_file="$write_tmp/next.json"
+    if ! printf '{}' > "$set_file" || ! printf '[]' > "$remove_file"; then
+        rm -rf -- "$write_tmp"
+        warn "Failed to prepare config update, skipping $plugin_name"
+        return 1
+    fi
+    for ((i = 0; i < param_count; i++)); do
+        local output_name output_value
+        output_name=$(jq -r ".params[$i].name" "$setup_file")
+        output_value="${PARAM_VALUES[$output_name]:-}"
+        if [[ -n "$output_value" ]]; then
+            if ! printf '%s' "$output_value" > "$value_file"; then
+                rm -rf -- "$write_tmp"
+                warn "Failed to prepare config update, skipping $plugin_name"
+                return 1
+            fi
+            if ! jq --arg key "$output_name" --rawfile value "$value_file" \
+                '. + {($key): $value}' "$set_file" > "$next_file"; then
+                rm -rf -- "$write_tmp"
+                warn "Failed to prepare config update, skipping $plugin_name"
+                return 1
+            fi
+            if ! mv -- "$next_file" "$set_file"; then
+                rm -rf -- "$write_tmp"
+                warn "Failed to prepare config update, skipping $plugin_name"
+                return 1
+            fi
+        else
+            if ! jq --arg key "$output_name" '. + [$key]' "$remove_file" > "$next_file"; then
+                rm -rf -- "$write_tmp"
+                warn "Failed to prepare config update, skipping $plugin_name"
+                return 1
+            fi
+            if ! mv -- "$next_file" "$remove_file"; then
+                rm -rf -- "$write_tmp"
+                warn "Failed to prepare config update, skipping $plugin_name"
+                return 1
+            fi
+        fi
+    done
+    if [[ "$provider_changed" == true ]]; then
+        if ! jq '. + ["api_key", "base_url"]' "$remove_file" > "$next_file"; then
+            rm -rf -- "$write_tmp"
+            warn "Failed to prepare config update, skipping $plugin_name"
+            return 1
+        fi
+        if ! mv -- "$next_file" "$remove_file"; then
+            rm -rf -- "$write_tmp"
+            warn "Failed to prepare config update, skipping $plugin_name"
+            return 1
+        fi
+    fi
+    if ! jq -n --rawfile set_json "$set_file" --rawfile remove_json "$remove_file" \
+        --arg version "$existing_version" \
+        '{set: ($set_json | fromjson), remove: (($remove_json | fromjson) | unique), version: $version}' \
+        | "$daemon_bin" --plugin-config-write "$daemon_toml" "$plugin_name"; then
+        rm -rf -- "$write_tmp"
+        warn "Failed to update $daemon_toml (configuration may have changed), skipping $plugin_name"
+        return 1
+    fi
+    rm -rf -- "$write_tmp" || true
 
-    # Show confirmation
-    for key in "${!PARAM_VALUES[@]}"; do
-        info "  $key = ${PARAM_VALUES[$key]}"
+    # Show confirmation (never echo secret values)
+    for ((i = 0; i < param_count; i++)); do
+        local key
+        key=$(jq -r ".params[$i].name" "$setup_file")
+        if [[ "${PARAM_SECRET[$key]:-false}" == "true" ]]; then
+            if [[ -n "${PARAM_VALUES[$key]:-}" ]]; then
+                info "  $key = ********"
+            else
+                info "  $key = (empty)"
+            fi
+        else
+            info "  $key = ${PARAM_VALUES[$key]:-}"
+        fi
     done
 
     info "Plugin $plugin_name configured"
@@ -268,7 +518,7 @@ fi
 # ── Locate or download release ────────────────────────────────────────────────
 
 TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
+SCRIPT_TMPDIR="$TMPDIR"
 
 # Auto-detect: if bin/ and assets/ exist next to this script, use local files
 # (BASH_SOURCE is unset when piped via curl|bash, so skip detection in that case)

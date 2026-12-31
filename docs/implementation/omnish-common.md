@@ -132,6 +132,7 @@ schedule = "0 0 4 * * *"
 ```toml
 [plugins.web_search]
 enabled = true
+provider = "deepseek"
 api_key = "my-search-api-key"
 
 [plugins.another_plugin]
@@ -350,6 +351,7 @@ schedule = "0 0 4 * * *"
 # 插件配置（每个插件以名称为键，ConfigMap 存储参数）
 [plugins.web_search]
 enabled = true
+provider = "deepseek"
 api_key = "my-search-api-key"
 
 [plugins.another_plugin]

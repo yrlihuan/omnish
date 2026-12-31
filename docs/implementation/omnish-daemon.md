@@ -118,7 +118,7 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
 - **目录事件自动激活/卸载（#593）**：`FileWatcher` 在 `plugins_dir` 上同时监听 `IN_CREATE`/`IN_DELETE`/`IN_MOVED_FROM`，新增 `PluginManager::rescan()` 调和 on-disk 子目录与内存插件列表，按需添加或移除 `ToolRegistry` 条目；`reload_plugins` 折入 `rescan` 后 daemon.toml 路径与文件系统路径汇聚到单一调和例程，消除两个 watcher 任务间的顺序依赖；`rescan` 在 `read_dir` 失败时早退避免瞬时不可读时大规模卸载已加载插件；为处理 `mkdir 然后 cp` 的两步模式（inotify on plugins_dir 非递归），rescan 为每个插件子目录额外注册 watch
 - **内嵌资源自动安装**：守护进程启动时将编译期内嵌的 `tool.json` 写入 `~/.omnish/plugins/builtin/`（每次启动覆盖），`tool.override.json.example` 仅在不存在时写入
 - **按需自动安装捆绑插件**：`auto_install_bundled_plugins()` 检测 `daemon.toml` 中 `[tools.<name>]` 配置是否包含 `api_key` 字段，若有则自动将对应捆绑插件（如 `web_search`）写入 `~/.omnish/plugins/` 目录
-- **web_fetch 内置插件**：使用 jina.ai reader 抓取网页内容的内置插件，始终自动安装（无需 API key）。包含可执行脚本 `web_fetch`、外部格式化器 `web_fetch_formatter`，通过 `needs_summarization` 标志触发 LLM 摘要化
+- **web_fetch 内置插件**：新安装配置默认 `provider = "deepseek"` 使用 DeepSeek Fetch API，也支持 `provider = "jina"` 使用 Jina Reader；始终自动安装。包含可执行脚本 `web_fetch`、外部格式化器 `web_fetch_formatter`，通过 `needs_summarization` 标志触发 LLM 摘要化
 - **ToolRegistry 集成**：`register_all()` 方法将所有已加载插件的工具元数据（display_name、formatter 名称、status_template、plugin_type、plugin_name）批量注册到 `ToolRegistry` 中，供智能体循环统一查询
 - **多行描述支持**：`tool.json` 和 `tool.override.json` 中的 `description` 字段可以是字符串或字符串数组（以 `\n` 拼接）
 - **config_params 声明**：`tool.json` 可声明 `config_params` 数组（每个含 `name`、`label`、`kind`），声明可配置参数供 `/config` 菜单生成。插件的 `config_params` 在 `PluginConfigMeta` 中暴露给配置系统
@@ -1502,6 +1502,12 @@ check_url = "https://github.com/..."
 
 [plugins.web_search]
 enabled = true
+provider = "deepseek"
+api_key = "..."
+
+[plugins.web_fetch]
+enabled = true
+provider = "deepseek"
 api_key = "..."
 
 [context.hourly_summary]
@@ -2313,10 +2319,15 @@ async fn main() -> anyhow::Result<()> {
 - `summarize_tool_result()` 函数：按 `max_content_chars` 截断后调用 LLM
 - `merge_tool_params()` 函数：将插件 config_params 浅合并到工具调用 input
 
-**web_fetch 内置插件：**
-- 使用 jina.ai reader 抓取网页内容，始终自动安装（无需 API key）
-- 包含可执行脚本 `web_fetch`、外部格式化器 `web_fetch_formatter`
-- 通过 `needs_summarization` 标志触发 LLM 摘要化
+**web_search / web_fetch 内置插件：**
+- `web_search` 支持 `provider = "deepseek"` 和 `provider = "brave"`；`web_fetch` 支持 `provider = "deepseek"` 和 `provider = "jina"`
+- 新安装由 setup 流程显式写入 `provider = "deepseek"`；旧配置缺少 `provider` 时保持兼容：`web_search` 默认 Brave，`web_fetch` 默认 Jina
+- 安装向导和 `/config` 对 provider 做去空白、转小写和支持值校验；主动切换服务时清除旧的 `api_key` 和自定义 `base_url`，旧配置补齐原默认 provider 时保留已有配置
+- 插件 setup 向导按所选服务显示对应密钥提示，`secret` 参数使用无回显输入并在确认信息中脱敏；通过 `omnish-daemon --plugin-config-read/write` 以 `toml_edit` 语义按键读写插件段，保留其他字段/类型/注释并在校验通过后原子替换；读取返回配置内容哈希版本，写入在目标锁内校验版本，冲突时拒绝覆盖；向导仅在 `--version` 输出包含 `plugin-config-edit` 标记时调用该入口，并通过 stdin 传递密钥与更新内容
+- `ConfigUpdate` 对 `daemon.toml` 的保存使用目标文件锁和同目录 `StagedConfig` 暂存副本：整批修改、完整配置校验、提交均成功后才更新内存，失败时保留原文件与内存配置
+- DeepSeek provider 使用 `Authorization: Bearer <api_key>` 调用 `https://api.deepseek.com/v1/tools/search` 和 `/v1/tools/fetch`；可通过 `base_url` 覆盖对应 provider 端点
+- 旧用户继续使用 Brave Search / Jina Reader 时无需迁移 provider；Brave/Jina 的密钥不会自动兼容 DeepSeek，切换 provider 时不要复用旧 key
+- 包含可执行脚本和外部格式化器，`web_fetch` 通过 `needs_summarization` 标志触发 LLM 摘要化
 
 **ConversationManager 孤立 tool_use 消毒：**
 - `sanitize_orphaned_tool_use()` 在启动加载时扫描线程，为缺少匹配 tool_result 的 tool_use 注入合成错误 tool_result，防止 API 拒绝

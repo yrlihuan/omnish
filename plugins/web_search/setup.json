@@ -1,8 +1,32 @@
 {
+  "provider_param": "provider",
+  "legacy_default": "brave",
   "params": [
     {
+      "name": "provider",
+      "prompt": "Search provider (deepseek or brave; fresh installs default to deepseek)",
+      "default": "deepseek",
+      "choices": ["deepseek", "brave"],
+      "required": false,
+      "secret": false
+    },
+    {
       "name": "api_key",
-      "prompt": "Brave Search API key",
+      "prompt": "API key for the selected provider",
+      "prompt_by": {
+        "param": "provider",
+        "values": {
+          "deepseek": "DeepSeek API key",
+          "brave": "Brave Search API key"
+        }
+      },
+      "prompt_hint_by": {
+        "param": "provider",
+        "values": {
+          "deepseek": "required",
+          "brave": "required"
+        }
+      },
       "required": true,
       "secret": true
     }

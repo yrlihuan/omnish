@@ -1,0 +1,35 @@
+{
+  "provider_param": "provider",
+  "legacy_default": "jina",
+  "params": [
+    {
+      "name": "provider",
+      "prompt": "Fetch provider (deepseek or jina; fresh installs default to deepseek)",
+      "default": "deepseek",
+      "choices": ["deepseek", "jina"],
+      "required": false,
+      "secret": false
+    },
+    {
+      "name": "api_key",
+      "prompt": "API key for the selected provider",
+      "prompt_by": {
+        "param": "provider",
+        "values": {
+          "deepseek": "DeepSeek API key",
+          "jina": "Jina API key"
+        }
+      },
+      "prompt_hint_by": {
+        "param": "provider",
+        "values": {
+          "deepseek": "required",
+          "jina": "optional; leave empty for unauthenticated access"
+        }
+      },
+      "required": false,
+      "required_when": { "provider": "deepseek" },
+      "secret": true
+    }
+  ]
+}
