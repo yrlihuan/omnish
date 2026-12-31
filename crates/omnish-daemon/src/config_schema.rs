@@ -497,6 +497,14 @@ pub fn build_tool_params_item(
 // add_global_rule / edit_global_rule RPCs via apply_config_changes.
 
 fn find_schema_item<'a>(schema: &'a [SchemaItem], path: &str) -> Option<&'a SchemaItem> {
+    // A client may still have the pre-grouping menu open across an update.
+    let path = match path {
+        "tasks.house_keeping.enabled" => "tasks.built_in_tasks.house_keeping.enabled",
+        "tasks.house_keeping.period" => "tasks.built_in_tasks.house_keeping.period",
+        "tasks.hourly_summary.enabled" => "tasks.built_in_tasks.hourly_summary.enabled",
+        "tasks.daily_summary.enabled" => "tasks.built_in_tasks.daily_notes.enabled",
+        _ => path,
+    };
     schema.iter().find(|s| s.path == path)
 }
 
@@ -1077,8 +1085,8 @@ mod tests {
         assert!(schema.iter().any(|s| s.path == "llm.use_cases.completion"));
         assert!(schema.iter().any(|s| s.path == "llm.use_cases.task"));
         assert!(schema.iter().any(|s| s.path == "llm.backends.__new__" && s.handler.is_some()));
-        assert!(schema.iter().any(|s| s.path == "tasks.hourly_summary.enabled"));
-        assert!(schema.iter().any(|s| s.path == "tasks.daily_summary.enabled"));
+        assert!(schema.iter().any(|s| s.path == "tasks.built_in_tasks.hourly_summary.enabled"));
+        assert!(schema.iter().any(|s| s.path == "tasks.built_in_tasks.daily_notes.enabled"));
     }
 
     #[test]
@@ -1249,8 +1257,8 @@ base_url = "http://example.com/v1"
         assert!(items.iter().any(|i| i.path == "llm.use_cases.completion"));
         assert!(items.iter().any(|i| i.path == "llm.use_cases.task"));
         assert!(items.iter().any(|i| i.path == "llm.backends.__new__.name"));
-        assert!(items.iter().any(|i| i.path == "tasks.hourly_summary.enabled"));
-        assert!(items.iter().any(|i| i.path == "tasks.daily_summary.enabled"));
+        assert!(items.iter().any(|i| i.path == "tasks.built_in_tasks.hourly_summary.enabled"));
+        assert!(items.iter().any(|i| i.path == "tasks.built_in_tasks.daily_notes.enabled"));
     }
 
     #[test]

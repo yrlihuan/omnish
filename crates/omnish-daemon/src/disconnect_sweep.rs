@@ -14,9 +14,8 @@ pub struct DisconnectSweepTask {
     schedule: String,
 }
 
-/// Cron expression for the sweep (every 10 minutes). Hardcoded because this
-/// task is system-level maintenance; we deliberately don't expose it in
-/// daemon.toml. `normalize_cron` adds the seconds field.
+/// Default sweep interval. The Tasks menu exposes only the enabled switch.
+/// `normalize_cron` adds the seconds field.
 const DEFAULT_SCHEDULE: &str = "*/10 * * * *";
 
 /// Grace window between "transport connection dropped" and "end the session"

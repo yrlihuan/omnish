@@ -37,7 +37,7 @@ type MenuExitHandler<'a> = Option<&'a mut dyn FnMut(&str, Vec<MenuChange>) -> Op
 /// Returns `true` if the change was saved successfully, `false` to revert.
 type MenuChangeHandler<'a> = Option<&'a mut dyn FnMut(&MenuChange) -> bool>;
 
-/// Callback invoked after an accepted non-form change, to reload the current
+/// Callback invoked on entry and after an accepted toggle, to reload the current
 /// menu level's items (e.g. derived status labels that depend on the change).
 type MenuReloadHandler<'a> = Option<&'a mut dyn FnMut(&[String]) -> Option<Vec<MenuItem>>>;
 
@@ -54,6 +54,8 @@ pub enum MenuItem {
         /// Custom label for the auto-appended submit button in form_mode.
         /// None falls back to `config.done`.
         submit_label: Option<String>,
+        /// Show enabled state and schedule from the live child values.
+        task_summary: bool,
     },
     /// Choose from a fixed set of options.
     Select {
@@ -183,6 +185,45 @@ fn visible_count(total: usize) -> usize {
     total.min(MAX_VISIBLE)
 }
 
+fn select_display(options: &[String], value: &str) -> String {
+    // User task models use an empty wire value for inheritance. Backend
+    // names are literal, even if they match a translated menu option.
+    if options.first().is_some_and(String::is_empty) {
+        if value.is_empty() {
+            crate::i18n::t("config.follow_task_default").to_string()
+        } else {
+            value.to_string()
+        }
+    } else {
+        crate::i18n::translate_option(value)
+    }
+}
+
+fn task_summary(children: &[MenuItem]) -> String {
+    let mut fields = Vec::new();
+    for child in children {
+        match child {
+            MenuItem::Toggle { value, .. } => {
+                fields.push(crate::i18n::t(if *value { "on" } else { "off" }).to_owned());
+            }
+            MenuItem::Label { label } => fields.push(label.clone()),
+            MenuItem::Select { options, selected, .. } if options.first().is_some_and(String::is_empty) => {
+                if let Some(value) = options.get(*selected) {
+                    fields.push(select_display(options, value));
+                }
+            }
+            MenuItem::Submenu { children, .. } => {
+                fields.push(children.iter().filter_map(|c| match c {
+                    MenuItem::Toggle { label, value: true } => Some(label.as_str()),
+                    _ => None,
+                }).collect::<Vec<_>>().join(", "));
+            }
+            _ => {}
+        }
+    }
+    fields.join("  ")
+}
+
 /// Render a menu item line. All values/indicators shown inline after label.
 fn render_menu_item(item: &MenuItem, selected: bool, cols: u16) -> String {
     let indent = "  ";
@@ -207,9 +248,12 @@ fn render_menu_item(item: &MenuItem, selected: bool, cols: u16) -> String {
         MenuItem::Select { options, selected: idx, .. } => {
             let val = options
                 .get(*idx)
-                .map(|s| crate::i18n::translate_option(s))
+                .map(|s| select_display(options, s))
                 .unwrap_or_default();
             format!(" {GRAY}[{}]{RESET}", val)
+        }
+        MenuItem::Submenu { children, task_summary: true, .. } => {
+            format!(" {GRAY}▸  {}{RESET}", task_summary(children))
         }
         MenuItem::Submenu { .. } => format!(" {GRAY}\u{25b8}{RESET}"),
         MenuItem::Button { .. } => String::new(),
@@ -246,6 +290,20 @@ fn render_menu_item(item: &MenuItem, selected: bool, cols: u16) -> String {
         }
     }
 
+    let room = (cols as usize).saturating_sub(indent.len());
+    // Keep an on/off indicator visible even for long hostnames.
+    let label_room = if matches!(item, MenuItem::Toggle { .. }) {
+        room.saturating_sub(crate::display::display_width(&suffix))
+    } else {
+        room
+    };
+    let label = crate::display::truncate_cols(label, label_room);
+    let remaining = room.saturating_sub(crate::display::display_width(&label));
+    let suffix = if crate::display::display_width(&suffix) > remaining {
+        format!("{}{RESET}", crate::display::truncate_cols(&suffix, remaining))
+    } else {
+        suffix
+    };
     if selected {
         format!("\r{}{BOLD_REVERSE}{}{RESET}{}\x1b[K", indent, label, suffix)
     } else {
@@ -280,7 +338,9 @@ fn render_hint(remaining_below: usize, item: Option<&MenuItem>) -> String {
 }
 
 /// Breadcrumb title line (with scroll-up indicator).
-fn render_title(breadcrumb: &str, scroll_offset: usize) -> String {
+fn render_title(breadcrumb: &str, scroll_offset: usize, cols: u16) -> String {
+    let room = if scroll_offset > 0 { cols.saturating_sub(15) } else { cols };
+    let breadcrumb = crate::display::truncate_cols(breadcrumb, room as usize);
     if scroll_offset > 0 {
         format!(
             "\r{BOLD}{}{RESET} {DIM}(\u{25b2} {} more){RESET}\x1b[K",
@@ -319,7 +379,7 @@ fn render_full(
     // Breadcrumb title, or the active notice in its place
     match notice {
         Some(line) => out.push_str(line),
-        None => out.push_str(&render_title(breadcrumb, scroll_offset)),
+        None => out.push_str(&render_title(breadcrumb, scroll_offset, cols)),
     }
     out.push_str(NEWLINE);
 
@@ -575,6 +635,7 @@ struct NavEntry {
 
 /// Snapshot of a single form field for restore-on-ESC.
 enum FieldSnapshot {
+    Toggle(bool),
     TextInput(String),
     Select(usize),
     Skip,
@@ -584,6 +645,7 @@ fn snapshot_fields(items: &[MenuItem]) -> Vec<FieldSnapshot> {
     items.iter().map(|item| match item {
         MenuItem::TextInput { value, .. } => FieldSnapshot::TextInput(value.clone()),
         MenuItem::Select { selected, .. } => FieldSnapshot::Select(*selected),
+        MenuItem::Toggle { value, .. } => FieldSnapshot::Toggle(*value),
         _ => FieldSnapshot::Skip,
     }).collect()
 }
@@ -593,9 +655,35 @@ fn restore_fields(items: &mut [MenuItem], snapshot: &[FieldSnapshot]) {
         match (item, snap) {
             (MenuItem::TextInput { value, .. }, FieldSnapshot::TextInput(orig)) => *value = orig.clone(),
             (MenuItem::Select { selected, .. }, FieldSnapshot::Select(orig)) => *selected = *orig,
+            (MenuItem::Toggle { value, .. }, FieldSnapshot::Toggle(orig)) => *value = *orig,
             _ => {}
         }
     }
+}
+
+// Save only changed host selections. An unmodified checkbox must not
+// overwrite a concurrent edit made since the menu opened.
+fn toggle_edits(items: &[MenuItem], original: &[FieldSnapshot], prefix: &str) -> Vec<MenuChange> {
+    items.iter().zip(original).filter_map(|(item, before)| {
+        match (item, before) {
+            (MenuItem::Toggle { label, value }, FieldSnapshot::Toggle(old)) if old != value => {
+                Some(MenuChange { path: format!("{prefix}.{label}"), value: value.to_string() })
+            }
+            _ => None,
+        }
+    }).collect()
+}
+
+// The server refreshes the entire tree on save. Reuse the parent menu only
+// when each old index still names the same submenu in the refreshed tree.
+fn same_parent(mut items: &[MenuItem], stack: &[NavEntry], breadcrumb: &[String]) -> bool {
+    for (entry, name) in stack.iter().zip(breadcrumb.iter().skip(1)) {
+        match items.get(entry.parent_index) {
+            Some(MenuItem::Submenu { label, children, .. }) if label == name => items = children,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Dispatch a non-form-mode change: call `on_change` if provided, otherwise
@@ -935,7 +1023,8 @@ pub fn run_menu(
                             // Remove handler changes from main changes vec
                             changes.retain(|c| !c.path.starts_with(&handler_prefix));
 
-                            if !handler_changes.is_empty() {
+                            // Host selection is a batch edit. ESC cancels it, Done saves it.
+                            if handler_name != "task_targets" && !handler_changes.is_empty() {
                                 // Clean up widget BEFORE calling callback so any
                                 // stdout output from the callback (e.g. error messages)
                                 // doesn't shift the cursor and break cleanup (#469).
@@ -986,6 +1075,15 @@ pub fn run_menu(
 
                 match &mut current_items[cursor] {
                     MenuItem::Submenu { label, children, form_mode, submit_label, .. } => {
+                        if !*form_mode {
+                            if let Some(reload) = &mut on_reload {
+                                let mut path = breadcrumb_parts.clone();
+                                path.push(label.clone());
+                                if let Some(fresh) = reload(&path) {
+                                    *children = fresh;
+                                }
+                            }
+                        }
                         if children.is_empty() {
                             continue;
                         }
@@ -1086,7 +1184,7 @@ pub fn run_menu(
                         // array so storage and matching stay locale-independent.
                         let display_options: Vec<String> = options_clone
                             .iter()
-                            .map(|s| crate::i18n::translate_option(s))
+                            .map(|s| select_display(&options_clone, s))
                             .collect();
                         if let Some(idx) = run_select(&select_title, &display_options, old_selected) {
                             *selected = idx;
@@ -1195,6 +1293,33 @@ pub fn run_menu(
                         if let Some(ref handler_name) = current_handler {
                             if let Some(ref mut callback) = on_handler_exit {
                                 let handler_prefix = breadcrumb_parts[1..].join(".");
+                                if handler_name == "task_targets" {
+                                    let entry = nav_stack.last().unwrap();
+                                    let edits = toggle_edits(current_items, &entry.form_snapshot, &handler_prefix);
+                                    changes.retain(|c| !c.path.starts_with(&handler_prefix));
+                                    if !edits.is_empty() {
+                                        let Some(refreshed) = callback(handler_name, edits) else {
+                                            // Keep the draft open for correction or cancellation.
+                                            continue;
+                                        };
+                                        *items = refreshed;
+                                    }
+                                    common::write_stdout(render_cleanup(last_item_count).as_bytes());
+                                    let entry = nav_stack.pop().unwrap();
+                                    breadcrumb_parts.pop();
+                                    if same_parent(items, &nav_stack, &breadcrumb_parts) {
+                                        cursor = entry.cursor;
+                                        scroll_offset = entry.scroll_offset;
+                                    } else {
+                                        nav_stack.clear();
+                                        breadcrumb_parts.truncate(1);
+                                        cursor = first_interactive(items);
+                                        scroll_offset = 0;
+                                    }
+                                    form_auto_edit_active = true;
+                                    needs_redraw = true;
+                                    continue;
+                                }
                                 // Collect current item values directly (not from changes)
                                 // so that default/unchanged Select values are included.
                                 let mut handler_changes: Vec<MenuChange> = current_items.iter()
@@ -1338,7 +1463,7 @@ fn repaint_title(
         Some(line) => line,
         None => {
             *notice = None;
-            render_title(breadcrumb, scroll_offset)
+            render_title(breadcrumb, scroll_offset, cols)
         }
     };
     let up = total_lines(item_count) - 1;
@@ -1391,6 +1516,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_target_form_saves_only_deltas_and_cancel_restores_toggles() {
+        let mut rows = vec![
+            MenuItem::Toggle { label: "alice@a".into(), value: true },
+            MenuItem::Toggle { label: "bob@b".into(), value: false },
+            MenuItem::Toggle { label: "me@c (offline)".into(), value: true },
+        ];
+        let before = snapshot_fields(&rows);
+        for row in &mut rows[..2] {
+            let MenuItem::Toggle { value, .. } = row else { panic!() };
+            *value = !*value;
+        }
+        let edits = toggle_edits(&rows, &before, "task.hosts");
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].path, "task.hosts.alice@a");
+        assert_eq!(edits[0].value, "false");
+        assert_eq!(edits[1].value, "true");
+        restore_fields(&mut rows, &before);
+        assert!(toggle_edits(&rows, &before, "task.hosts").is_empty());
+    }
+
+    #[test]
+    fn task_summary_uses_current_values_and_fits_the_terminal() {
+        let task = MenuItem::Submenu {
+            label: "check".into(), handler: None, form_mode: false, submit_label: None,
+            task_summary: true,
+            children: vec![
+                MenuItem::Toggle { label: "Enabled".into(), value: true },
+                MenuItem::Label { label: "0 0 * * * *".into() },
+                MenuItem::Select {
+                    label: crate::i18n::t("config.model").into(), selected: 1,
+                    options: vec![String::new(), "fast".into()], prefills: vec![],
+                },
+            ],
+        };
+        let line = common::strip_ansi(&render_menu_item(&task, true, 80));
+        assert!(line.contains("check") && line.contains("0 0 * * * *") && line.contains("fast"));
+        let small = common::strip_ansi(&render_menu_item(&task, true, 20));
+        assert!(crate::display::display_width(small.trim()) <= 20);
+    }
+
+    #[test]
     fn test_build_path() {
         let bc = vec!["Config".to_string(), "LLM".to_string()];
         assert_eq!(build_path(&bc, "default"), "LLM.default");
@@ -1413,6 +1579,7 @@ mod tests {
             handler: None,
             form_mode: false,
             submit_label: None,
+            task_summary: false,
         };
         assert_eq!(item.label(), "LLM");
     }
@@ -1425,6 +1592,7 @@ mod tests {
             handler: None,
             form_mode: false,
             submit_label: None,
+            task_summary: false,
         };
         let line = render_menu_item(&item, false, 80);
         let text = common::strip_ansi(&line);
@@ -1506,7 +1674,7 @@ mod tests {
     #[test]
     fn test_render_hint_submenu() {
         crate::i18n::init("en");
-        let item = MenuItem::Submenu { label: "X".to_string(), children: vec![], handler: None, form_mode: false, submit_label: None };
+        let item = MenuItem::Submenu { label: "X".to_string(), children: vec![], handler: None, form_mode: false, submit_label: None, task_summary: false };
         let hint = render_hint(0, Some(&item));
         assert!(hint.contains("open"));
     }
@@ -1557,6 +1725,7 @@ mod tests {
                 handler: None,
                 form_mode: false,
                 submit_label: None,
+                task_summary: false,
             },
         ];
         let output = render_full("Config", &items, 0, 60, 0, None);

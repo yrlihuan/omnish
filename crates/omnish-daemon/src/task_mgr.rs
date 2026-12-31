@@ -486,9 +486,8 @@ pub fn inject_task_defaults(tasks: &mut omnish_common::config::TasksConfig) {
         ("thread_summary", crate::thread_summary::ThreadSummaryTask::defaults()),
         ("plugin_bundle", crate::plugin_bundle_task::PluginBundleTask::defaults()),
         ("writer_idle", crate::writer_idle::WriterIdleTask::defaults()),
-        // disconnect_sweep is a system-level maintenance task with no
-        // intended user configuration; its defaults are hardcoded in the
-        // task itself and not surfaced in daemon.toml.
+        // disconnect_sweep keeps its internal defaults in the job. The
+        // Tasks menu reads enabled and schedule from ScheduledTask.
     ];
     for (name, defaults) in all_defaults {
         let entry = tasks.entry(name.to_string()).or_default();
@@ -654,6 +653,7 @@ mod tests {
         let mut next = agent_config("new");
         next.targets = vec!["bob@second".into()];
         next.timeout_secs = 42;
+        next.model = Some("new-backend".into());
         mgr.fail_add = true; // An execution-only edit must not try to register.
         mgr.save_agent(&ctx, "demo", |_| Ok(next.clone())).await.unwrap();
         assert_eq!(mgr.tasks["demo"].uuid, id);
@@ -661,6 +661,13 @@ mod tests {
         assert_eq!(current.prompt, "new");
         assert_eq!(current.targets, ["bob@second"]);
         assert_eq!(current.timeout_secs, 42);
+        assert_eq!(current.model.as_deref(), Some("new-backend"));
+        assert_eq!(running.model, None);
+        next.model = None;
+        mgr.save_agent(&ctx, "demo", |_| Ok(next.clone())).await.unwrap();
+        assert_eq!(mgr.tasks["demo"].uuid, id);
+        assert_eq!(gate.snapshot(id).unwrap().model, None);
+        assert_eq!(current.model.as_deref(), Some("new-backend"));
         assert_eq!(running.prompt, "old");
         assert_eq!(running.targets, ["alice@first"]);
         assert!(mgr.reload_agent_files(&ctx).await.updated.is_empty());

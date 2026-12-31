@@ -186,6 +186,13 @@ Built-in commands:
 /integrate ssh            # show SSH config snippet for RemoteCommand
 ```
 
+Open **/config > Scheduled tasks** to enable or disable built-in jobs and user tasks.
+For user tasks, select **Targets**, toggle hosts, then choose **Done** to save them
+together. Esc discards the selection changes. Offline targets stay selected until
+you remove them. Choose **Model > Follow task default** to inherit
+`llm.use_cases.task`, which falls back to `llm.default`. Use `/tasks help` to
+create tasks or edit their schedule, prompt, and timeout.
+
 Chat-mode commands (available only inside a chat session):
 
 ```bash

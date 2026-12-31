@@ -20,7 +20,7 @@ omnish-daemon 是omnish系统的核心守护进程，负责：
 13. 工具结果格式化（FormatterManager 模块，内置 read/edit/default 格式化器注册表 + 外部格式化器子进程支持）
 14. 守护进程日志轮转（每日自动轮转到 `~/.omnish/logs/daemon.log`）
 15. 自动更新与优雅重启（升级后以退出码 42 退出，由 systemd 用新二进制重启；UpdateCache 管理多平台包缓存，支持客户端版本检查与流式包分发）
-16. 配置管理（基于 config_schema.toml 的 TUI 配置菜单，支持 ConfigQuery/ConfigUpdate 消息，变更写回 daemon.toml）
+16. 配置管理（基于 config_schema.toml 的 TUI 配置菜单，支持 ConfigQuery/ConfigUpdate 消息，变更写回 daemon.toml 或对应用户任务文件）
 17. 线程级模型选择（每个聊天线程可独立指定 LLM 后端模型）
 18. 线程用量追踪（`/thread stats` 命令，ThreadUsage 存储在 ThreadMeta 中，支持累计/单次用量、缓存命中率、模型切换重置）
 
@@ -1105,6 +1105,15 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 - `sandbox.rules.__add__.<field>` → `"add_global_rule"`
 - `sandbox.rules.__edit__.<plugin>.<idx>.<field>` → `"edit_global_rule:<plugin>:<idx>"`
 
+### 定时任务菜单
+
+`server/task_menu.rs` 在 `ConfigQuery` 中构建两组菜单。已停用的任务也会显示。无效的用户任务文件只显示文件名和错误，保留上一次有效调度的规则见 #707。
+
+- `tasks.built_in_tasks.<name>` 展示内置任务的状态和 cron 表达式。启停写入 `daemon.toml` 中的 `tasks.<name>.enabled`。自动更新开关也可从通用菜单修改。内置任务沿用各自的模型路由，不提供主机和模型选择。
+- `tasks.user_tasks.<name>` 读取 `~/.omnish/tasks/<name>.toml`。启停和模型选择即时保存。模型选项来自已成功初始化的后端，空值清除任务级覆盖，按 `llm.use_cases.task`、`llm.default` 的顺序继承。
+- 目标主机选项合并已配置的目标与在线 agent。选项路径使用目标字符串的 UTF-8 字节十六进制编码，用户或主机名中的点不会改变菜单层级。提交时按当前文件和在线列表核对选项，只更新变更的选择，拒绝无目标或新增主机已离线的修改。
+- 用户任务每次提交只涉及一个文件。先取得同名操作锁，再由 `TaskManager::save_agent` 读取最新内容、校验、暂存并发布。任务运行或会话维护期间拒绝编辑。修改主机和模型时保留会话和 Job UUID。
+
 ### ConfigQuery/ConfigUpdate 消息处理
 
 **`ConfigQuery`** - 客户端请求配置菜单数据
@@ -1114,8 +1123,7 @@ tombstone 线程刻意不在内存中，因此该函数**按需从磁盘读取**
 - 返回 `ConfigResponse { items, handlers }`
 
 **`ConfigUpdate { changes }`** - 客户端提交配置变更
-- 调用 `apply_config_changes()` 写入 `daemon.toml`
-- 成功后重新加载配置到 `ServerOpts.daemon_config`
+- 用户任务由 `task_menu::save` 单独保存。其余设置由 `apply_config_changes()` 写入 `daemon.toml`，成功后重新加载到 `ServerOpts.daemon_config`
 - 返回 `ConfigUpdateResult { ok, error }`
 
 ### 客户端更新检查与包分发

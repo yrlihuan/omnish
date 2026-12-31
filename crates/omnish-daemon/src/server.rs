@@ -1,3 +1,5 @@
+mod task_menu;
+
 use anyhow::Result;
 use omnish_daemon::conversation_mgr::{host_change_event, ConversationManager, ThreadMeta};
 use omnish_daemon::host_registry::HostRegistry;
@@ -1104,7 +1106,8 @@ async fn handle_message(
             let clients = mgr.list_clients().await;
             let agents: Vec<omnish_daemon::host_registry::HostAgent> =
                 ctx.host_registry.lock().await.list().into_iter().cloned().collect();
-            let (mut items, handlers) = crate::config_schema::build_config_items(&config, &plugin_metas, &clients);
+            let (mut items, mut handlers) = crate::config_schema::build_config_items(&config, &plugin_metas, &clients);
+            task_menu::populate(ctx, &config, &agents, &mut items, &mut handlers);
             items.extend(crate::config_schema::build_agent_items(&agents));
             // Inject tool param metadata so the client can offer Select pickers
             // for Plugin / Param name in sandbox rule forms.
@@ -1452,6 +1455,10 @@ async fn save_config_changes(
     ctx: &HandlerCtx,
     changes: &[ConfigChange],
 ) -> Result<crate::config_schema::ConfigSideEffects> {
+    if changes.iter().any(|change| change.path.starts_with(task_menu::USER_PREFIX)) {
+        task_menu::save(ctx, changes).await?;
+        return Ok(Default::default());
+    }
     let mut mgr = ctx.task_mgr.lock().await;
     let path = &ctx.opts.config_path;
     let names = crate::config_schema::changed_tasks(changes)?;
@@ -6330,7 +6337,7 @@ mod tests {
         omnish_llm::tool::ToolCall { id: "id".into(), name: name.into(), input, extra: Default::default() }
     }
 
-    async fn test_handler_ctx(dir: &std::path::Path) -> HandlerCtx {
+    pub(super) async fn test_handler_ctx(dir: &std::path::Path) -> HandlerCtx {
         let session_mgr = Arc::new(SessionManager::new(
             dir.to_path_buf(),
             Default::default(),

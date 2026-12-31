@@ -2145,6 +2145,12 @@ daemon_addr = "~/.omnish/omnish.sock"
 - `/lock on` → `/test lock on`，`/lock off` → `/test lock off`
 - `CHAT_ONLY_COMMANDS` 更新：`/lock` → `/test lock`
 
+### 定时任务选择与保存
+
+进入 `/config` 的定时任务菜单时重新查询任务、主机和模型。任务名保留原始大小写和下划线，列表摘要从当前子菜单读取启停状态、调度、模型和目标。选择“跟随任务默认模型”发送空值。
+
+目标主机表单使用 `task_targets` 处理器。打开时保存开关快照，选择“完成”后只提交与快照不同的项。保存成功后刷新菜单并返回该任务，失败时保留草稿供修正。Esc 恢复快照，不提交修改。
+
 **Menu on_change 回调与失败自动回滚 (widgets/menu.rs):**
 - 新增 `MenuChangeHandler` 类型：`Option<&'a mut dyn FnMut(&MenuChange) -> bool>`，即时逐项变更回调
 - 新增 `dispatch_change()` 内部函数：非 form-mode 下路由变更到 on_change 回调，form-mode 下累积到 changes 列表

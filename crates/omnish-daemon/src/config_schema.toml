@@ -232,7 +232,7 @@ int_range = [80, 95]
 
 # ── Tasks ────────────────────────────────────────────
 [[items]]
-path = "tasks.house_keeping.enabled"
+path = "tasks.built_in_tasks.house_keeping.enabled"
 label = "Enabled"
 kind = "toggle"
 toml_key = "tasks.house_keeping.enabled"
@@ -241,23 +241,53 @@ toml_key = "tasks.house_keeping.enabled"
 # both in-memory eviction and on-disk directory cleanup apply. The task
 # itself runs hourly; this select only changes the inactivity threshold.
 [[items]]
-path = "tasks.house_keeping.period"
+path = "tasks.built_in_tasks.house_keeping.period"
 label = "Session retention"
 kind = "select"
 toml_key = "tasks.house_keeping.period"
 options = ["1 day", "2 days", "1 week", "2 weeks", "1 month", "3 months", "6 months"]
 
 [[items]]
-path = "tasks.hourly_summary.enabled"
+path = "tasks.built_in_tasks.hourly_summary.enabled"
 label = "Enabled"
 kind = "toggle"
 toml_key = "tasks.hourly_summary.enabled"
 
 [[items]]
-path = "tasks.daily_summary.enabled"
+path = "tasks.built_in_tasks.daily_notes.enabled"
 label = "Enabled"
 kind = "toggle"
 toml_key = "tasks.daily_notes.enabled"
+
+[[items]]
+path = "tasks.built_in_tasks.auto_update.enabled"
+label = "Enabled"
+kind = "toggle"
+toml_key = "tasks.auto_update.enabled"
+
+[[items]]
+path = "tasks.built_in_tasks.thread_summary.enabled"
+label = "Enabled"
+kind = "toggle"
+toml_key = "tasks.thread_summary.enabled"
+
+[[items]]
+path = "tasks.built_in_tasks.plugin_bundle.enabled"
+label = "Enabled"
+kind = "toggle"
+toml_key = "tasks.plugin_bundle.enabled"
+
+[[items]]
+path = "tasks.built_in_tasks.writer_idle.enabled"
+label = "Enabled"
+kind = "toggle"
+toml_key = "tasks.writer_idle.enabled"
+
+[[items]]
+path = "tasks.built_in_tasks.disconnect_sweep.enabled"
+label = "Enabled"
+kind = "toggle"
+toml_key = "tasks.disconnect_sweep.enabled"
 
 # ── Plugins ───────────────────────────────────────────
 # Install plugin form: URL or local path → submit. Daemon fetches the

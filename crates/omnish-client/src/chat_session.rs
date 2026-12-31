@@ -1056,7 +1056,12 @@ fn item_value(item: &ConfigItem) -> String {
     match &item.kind {
         ConfigItemKind::Toggle { value } => value.to_string(),
         ConfigItemKind::Select { options, selected } => {
-            options.get(*selected).cloned().unwrap_or_default()
+            let value = options.get(*selected).cloned().unwrap_or_default();
+            if value.is_empty() && item.path.starts_with("tasks.user_tasks.") {
+                crate::i18n::t("config.follow_task_default").to_string()
+            } else {
+                value
+            }
         }
         ConfigItemKind::TextInput { value } => {
             if value.is_empty() {
@@ -1190,6 +1195,18 @@ fn build_menu_tree(
         .map(|h| (h.path.as_str(), (h.handler.as_str(), h.label.as_str())))
         .collect();
 
+    let submenu_label = |path: &str, segment: &str| {
+        if let Some((_, label)) = submenu_lookup.get(path) {
+            crate::i18n::translate_label(label)
+        } else if path.strip_prefix("tasks.user_tasks.").is_some_and(|s| !s.contains('.')) {
+            // Task names are identifiers. Translating or title-casing them can
+            // merge distinct entries such as "backup" and "Backup".
+            segment.to_owned()
+        } else {
+            crate::i18n::translate_label(&segment_to_label(segment))
+        }
+    };
+
     // Pre-pass: collect custom submit button labels for form submenus.
     // An item whose path ends with `._submit` provides the submit (done) button
     // label for its parent submenu. The item itself is not emitted in the tree.
@@ -1212,9 +1229,7 @@ fn build_menu_tree(
             for (j, s) in segments[..segments.len().saturating_sub(1)].iter().enumerate() {
                 if j > 0 { schema_prefix.push('.'); }
                 schema_prefix.push_str(s);
-                let label = submenu_lookup.get(schema_prefix.as_str())
-                    .map(|(_, lbl)| crate::i18n::translate_label(lbl))
-                    .unwrap_or_else(|| crate::i18n::translate_label(&segment_to_label(s)));
+                let label = submenu_label(&schema_prefix, s);
                 display_parts.push(label);
             }
             display_parts.push(crate::i18n::translate_label(&item.label));
@@ -1224,12 +1239,22 @@ fn build_menu_tree(
 
         let segments = omnish_common::config_edit::split_key_path(&item.path);
         let mut current = &mut root;
+        let mut display_parts = Vec::new();
         for (i, seg) in segments.iter().enumerate() {
             if i == segments.len() - 1 {
                 // Leaf item: dispatch on kind. Button styling (destructive vs
                 // default) is carried in the kind payload, set by the daemon
                 // schema; client no longer special-cases path suffixes here.
-                let translated = crate::i18n::translate_label(&item.label);
+                let translated = if item.path.starts_with("tasks.user_tasks.") && segments.get(3).is_some_and(|s| s == "targets") {
+                    match item.label.strip_suffix(" (offline)") {
+                        Some(target) => format!("{} ({})", target, crate::i18n::t("config.offline")),
+                        None => item.label.clone(),
+                    }
+                } else if item.path.starts_with("tasks.") && seg == "schedule" && matches!(item.kind, ConfigItemKind::Label) {
+                    format!("{}  {}", crate::i18n::t("config.schedule"), item.label)
+                } else {
+                    crate::i18n::translate_label(&item.label)
+                };
                 let menu_item = match &item.kind {
                     ConfigItemKind::Toggle { value } => MenuItem::Toggle {
                         label: translated.clone(),
@@ -1263,20 +1288,10 @@ fn build_menu_tree(
                 };
                 current.push(menu_item);
 
-                // Build display path for path_map reverse lookup
-                let mut display_parts: Vec<String> = Vec::new();
-                let mut schema_prefix = String::new();
-                for (j, s) in segments[..i].iter().enumerate() {
-                    if j > 0 { schema_prefix.push('.'); }
-                    schema_prefix.push_str(s);
-                    let label = submenu_lookup.get(schema_prefix.as_str())
-                        .map(|(_, lbl)| crate::i18n::translate_label(lbl))
-                        .unwrap_or_else(|| crate::i18n::translate_label(&segment_to_label(s)));
-                    display_parts.push(label);
-                }
-                display_parts.push(crate::i18n::translate_label(&item.label));
+                display_parts.push(translated);
                 let display_key = display_parts.join(".");
                 path_map.insert(display_key, item.path.clone());
+                break;
             } else {
                 // Intermediate segment - find or create submenu.
                 // Dedup by (label, handler) rather than label alone: two distinct
@@ -1284,9 +1299,8 @@ fn build_menu_tree(
                 // sandbox rules with identical text), but their handlers always differ
                 // because handler strings encode the rule index.
                 let schema_path_so_far = segments[..=i].join(".");
-                let label = submenu_lookup.get(schema_path_so_far.as_str())
-                    .map(|(_, lbl)| crate::i18n::translate_label(lbl))
-                    .unwrap_or_else(|| crate::i18n::translate_label(&segment_to_label(seg)));
+                let label = submenu_label(&schema_path_so_far, seg);
+                display_parts.push(label.clone());
                 let new_handler: Option<String> = submenu_lookup.get(schema_path_so_far.as_str())
                     .and_then(|(name, _)| if name.is_empty() { None } else { Some(name.to_string()) });
 
@@ -1307,6 +1321,8 @@ fn build_menu_tree(
                             handler: new_handler,
                             form_mode,
                             submit_label,
+                            task_summary: i == 2 && segments[0] == "tasks"
+                                && matches!(segments[1].as_str(), "user_tasks" | "built_in_tasks"),
                         });
                         current.len() - 1
                     }
@@ -3688,6 +3704,7 @@ impl ChatSession {
             handler: Some("add_backend".to_string()),
             form_mode: true,
             submit_label: None,
+            task_summary: false,
         }};
 
         let mut items = vec![
@@ -3726,6 +3743,7 @@ impl ChatSession {
                 handler: None,
                 form_mode: false,
                 submit_label: None,
+                task_summary: false,
             },
             MenuItem::Submenu {
                 label: "Shell".to_string(),
@@ -3752,6 +3770,7 @@ impl ChatSession {
                 handler: None,
                 form_mode: false,
                 submit_label: None,
+                task_summary: false,
             },
             MenuItem::Toggle {
                 label: "Telemetry".to_string(),
@@ -3793,6 +3812,7 @@ impl ChatSession {
                 handler: None,
                 form_mode: false,
                 submit_label: None,
+                task_summary: false,
             },
         ];
 
@@ -3851,6 +3871,7 @@ impl ChatSession {
                 handler: None,
                 form_mode: false,
                 submit_label: None,
+                task_summary: false,
             };
 
             let mut current = items_shadow.borrow().clone();
@@ -4079,6 +4100,10 @@ impl ChatSession {
                         })
                         .collect();
                     drop(pm);
+                    if handler_name == "task_targets" && config_changes.len() != handler_changes.len() {
+                        notify_error("Host list changed, reopen /config".to_string());
+                        return None;
+                    }
 
                     // Register an expectation so we display a matching
                     // tagged NoticePush that this submit will produce. The
@@ -4177,7 +4202,34 @@ impl ChatSession {
             let mut reload_callback = |breadcrumb: &[String]| -> Option<Vec<widgets::menu::MenuItem>> {
                 let agent = crate::i18n::translate_label("Agent");
                 let this_host = crate::i18n::translate_label("This host");
-                if breadcrumb.len() >= 2
+                // Refresh tasks on entry for live hosts and changes by other clients.
+                // Auto update is also editable in General, so refresh that alias too.
+                let prefix = match &breadcrumb[1..] {
+                    [tasks] if tasks == crate::i18n::t("config.tasks") => Some("tasks."),
+                    [general, auto] if general == crate::i18n::t("config.general")
+                        && auto == crate::i18n::t("config.auto_update") => Some("general.auto_update."),
+                    _ => None,
+                };
+                if let Some(prefix) = prefix {
+                    let Ok(Message::ConfigResponse { mut items, handlers }) =
+                        rt.block_on(rpc_ref.call(Message::ConfigQuery)) else {
+                            notify_error("Could not refresh configuration".to_string());
+                            return None;
+                        };
+                    items.retain(|i| i.path.starts_with(prefix));
+                    let (mut tree, paths) = build_menu_tree(&items, &handlers);
+                    for name in &breadcrumb[1..] {
+                        let widgets::menu::MenuItem::Submenu { children, .. } = tree.into_iter()
+                            .find(|m| matches!(m, widgets::menu::MenuItem::Submenu { label, .. } if label == name))?
+                            else { return None };
+                        tree = children;
+                    }
+                    let mut map = path_map_ref.borrow_mut();
+                    map.retain(|_, path| !path.starts_with(prefix));
+                    map.extend(paths);
+                    return Some(tree);
+                }
+                if breadcrumb.len() == 3
                     && breadcrumb[breadcrumb.len() - 2] == agent
                     && breadcrumb[breadcrumb.len() - 1] == this_host
                 {
@@ -5370,6 +5422,45 @@ mod tests {
         // 40 CJK chars also truncated to 32 scalars, not bytes
         let cjk = "中".repeat(40);
         assert_eq!(normalize_thread_name(&cjk).chars().count(), 32);
+    }
+
+    #[test]
+    fn task_menu_preserves_names_and_routes_targets_by_identity() {
+        use widgets::menu::MenuItem;
+        let mut items = vec![];
+        let mut handlers = vec![];
+        for name in ["backup_job", "Backup_job", "model"] {
+            let prefix = format!("tasks.user_tasks.{name}");
+            handlers.push(ConfigHandlerInfo {
+                path: format!("{prefix}.targets"),
+                label: "Targets".into(),
+                handler: "task_targets".into(),
+            });
+            for (field, label) in [("enabled", "Enabled"), ("targets.ab", "me@node.local (offline)")] {
+                items.push(ConfigItem {
+                    path: format!("{prefix}.{field}"),
+                    label: label.to_string(),
+                    kind: ConfigItemKind::Toggle { value: true },
+                    prefills: vec![],
+                });
+            }
+        }
+        let (tree, paths) = build_menu_tree(&items, &handlers);
+        let MenuItem::Submenu { children, .. } = &tree[0] else { panic!() };
+        let MenuItem::Submenu { children: tasks, .. } = &children[0] else { panic!() };
+        assert_eq!(tasks.len(), 3);
+        for (task, name) in tasks.iter().zip(["backup_job", "Backup_job", "model"]) {
+            let MenuItem::Submenu { children, label, task_summary, .. } = task else { panic!() };
+            assert_eq!(label, name);
+            assert!(*task_summary);
+            assert!(matches!(&children[1], MenuItem::Submenu {
+                handler: Some(h), form_mode: true, ..
+            } if h == "task_targets"));
+            assert!(paths.iter().any(|(display, key)| {
+                display.contains(&format!(".{name}.")) && display.contains("me@node.local")
+                    && key == &format!("tasks.user_tasks.{name}.targets.ab")
+            }));
+        }
     }
 
     /// Regression test for the bug where two sandbox rules with identical
